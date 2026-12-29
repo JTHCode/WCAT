@@ -1,3 +1,4 @@
+import {publishing} from './release.mjs'
 import {knowledge,handoff,vault,compare} from './workflow.mjs'
 import {request,invoke} from './roles.mjs'
 import http from 'node:http'
@@ -22,7 +23,7 @@ function clean(value){
   assert(typeof value==='string' && value.trim() && value.length<=16000)
   return value.trim()
 }
-function change({action,site,id,version,value,due,scope,priority,provider,access}){
+function change({action,site,id,version,value,due,scope,priority,provider,access,outcome,baseline,period}){
   if(action==='site'){
     assert(clean(value).length<=80)
     const result=run('INSERT INTO sites(name,goal) VALUES(?,?)',clean(value),clean(due))
@@ -87,9 +88,16 @@ function change({action,site,id,version,value,due,scope,priority,provider,access
       stage=3
     }else if(action==='Approve revision' && stage===3){
       assert(/^\d{4}-\d\d-\d\d$/.test(due) && new Date(due).toISOString().startsWith(due))
-      value=due
+      if(lab.current(id)){
+        assert(due>=new Date().toLocaleDateString('sv-SE'))
+        const visits=Number(clean(baseline))
+        assert(Number.isSafeInteger(visits) && visits>0)
+        value=['Intended result: '+clean(outcome),'Baseline weekly visits: '+visits,'Comparison period: '+clean(period),'Recheck: '+due].join('\n')
+        run('UPDATE releases SET approved=?,signed=?,baseline=? WHERE task=?',draft,version+1,visits,id)
+      }else value=due
       stage=4
     }else if(action==='Record findings' && stage===4){
+      if(lab.current(id))assert(lab.current(id).state==='Verified' && lab.current(id).reminder)
       value=clean(value)
       stage=5
     }else throw Error()
@@ -109,17 +117,10 @@ function save(input){
     throw error
   }
 }
-if(!all('SELECT id FROM sites').length){
-  save({action:'site',value:'PaperGrove',due:'Help gift shoppers choose stationery with confidence. Use a warm, understated voice.'})
-  save({action:'site',value:'Lantern Bay',due:'Help first-time visitors plan a quiet weekend on the coast.'})
-  save({action:'brief',site:1,value:'Choosing a notebook as a gift'})
-  save({action:'Authorize brief',site:1,id:1,version:1})
-  save({action:'Submit draft',site:1,id:1,version:2,value:'A notebook for a friend\n\nFor someone going through a hard time, a blank page can be an invitation without an obligation. Choose a notebook that opens flat, with room for small reminders, sketches or a few words.\n\nA note inside the cover can be as simple as “For whenever you feel like writing.”'})
-  save({action:'brief',site:1,value:'A guide to recycled wrapping paper'})
-  save({action:'brief',site:2,value:'A weekend on the harbor trail'})
-}
+const lab=publishing(db)
 function snapshot(site){
   const sites=all('SELECT id,name FROM sites ORDER BY id')
+  if(!sites.length)return {sites,tasks:[],events:[],messages:[],proposals:[],jobs:[]}
   site??=sites[0].id
   const project=sites.find(p=>p.id===site)
   assert(project)
@@ -132,6 +133,7 @@ function snapshot(site){
   for(const task of tasks){
     const history=events.filter(e=>e.task===task.id)
     const drafts=history.filter(e=>e.action==='Submit draft')
+    task.lab=lab.snapshot(task.id)
     task.diff=drafts.length>1?compare(drafts[1].revision,drafts[0].revision):''
     handoff(task,history.reverse())
   }
@@ -142,6 +144,9 @@ async function launch({site,id,version,provider,included}){
   assert(task && ['Claude','Codex'].includes(provider))
   const role=['Strategist','Developer','Reviewer',null,'Analyst'][task.stage]
   assert(role && (role!=='Reviewer'||provider!==task.author))
+  if(role==='Analyst' && lab.current(id)){
+    assert(lab.current(id).state==='Verified' && lab.current(id).reminder)
+  }
   assert(included===true)
   assert(!all("SELECT id FROM jobs WHERE status='Running'").length)
   const job=run('INSERT INTO jobs(task,role,provider,status) VALUES(?,?,?,?)',id,role,provider,'Running').lastInsertRowid
@@ -172,6 +177,8 @@ async function launch({site,id,version,provider,included}){
 }
 let busy=false
 async function dispatch(input){
+  if(input.action==='Open lab')return lab.create(input)
+  if(['Publish','Restore','Sample','Recheck'].includes(input.action))return lab.release(input)
   if(!['Run role','Verify clients','Consult'].includes(input.action)){
     assert(!('provider' in input))
     return save(input)
@@ -200,7 +207,71 @@ async function dispatch(input){
     busy=false
   }
 }
+async function rehearsal(){
+  await new Promise(resolve=>lab.server.listen(0,'127.0.0.1',resolve))
+  try{
+    const site=save({action:'site',value:crypto.randomUUID(),due:'HTTP verification',access:'Neither'})
+    save({action:'brief',site,value:crypto.randomUUID()})
+    const id=all('SELECT id FROM tasks WHERE site=?',site)[0].id
+    const task={site,id}
+    await assert.rejects(()=>dispatch({...task,version:1,action:'Open lab'}))
+    save({...task,version:1,action:'Authorize brief'})
+    save({...task,version:2,action:'Submit draft',value:crypto.randomUUID()})
+    save({...task,version:3,action:'Pass review',value:'Checked'})
+    await dispatch({...task,version:4,action:'Open lab'})
+    const {version,draft,live}=lab.current(id)
+    const input={site,id,version,serial:0,action:'Publish'}
+    await assert.rejects(()=>dispatch(input))
+    save({...input,action:'Approve revision',due:'2099-12-01',outcome:'More visits',baseline:'100',period:'Weekly'})
+    input.version++
+    await assert.rejects(()=>dispatch({...input,site:1}))
+    await assert.rejects(()=>dispatch({...input,version}))
+    run('UPDATE tasks SET draft=? WHERE id=?','Tampered',id)
+    await assert.rejects(()=>dispatch(input))
+    run('UPDATE tasks SET draft=? WHERE id=?',draft,id)
+    await dispatch(input)
+    assert.equal(lab.current(id).state,'Verified')
+    await assert.rejects(()=>dispatch(input))
+    lab.schedule('2099-12-02')
+    lab.schedule('2099-12-03')
+    assert.equal(all("SELECT * FROM events WHERE task=? AND action LIKE 'Missed%'",id).length,1)
+    for(const [serial,value] of [60,90,70,60].entries()){
+      await dispatch({...input,action:'Sample',serial:serial+1,value})
+    }
+    assert(lab.current(id).investigation)
+    assert.equal(all('SELECT * FROM tasks WHERE site=?',site).length,2)
+    await assert.rejects(()=>dispatch({...input,action:'Sample',serial:5,value:40}))
+    await dispatch({...input,serial:5,action:'Restore'})
+    await lab.verify(id,live)
+    assert.equal(lab.current(id).state,'Restored')
+    const breakDirections=req=>{
+      if(lab.current(id).state==='Checking' && req.url==='/'+id+'/status')req.url='/missing'
+    }
+    lab.server.prependListener('request',breakDirections)
+    await dispatch({...input,serial:6})
+    assert.equal(lab.current(id).state,'Blocked')
+    lab.server.off('request',breakDirections)
+    assert.equal(lab.current(id).live,draft)
+    await assert.rejects(()=>dispatch({...input,serial:7}))
+    await dispatch({...input,serial:7,action:'Restore'})
+    await lab.verify(id,live)
+    assert.equal(lab.current(id).state,'Restored')
+    save({...input,action:'Request changes',value:'Revise before reapproval'})
+    await assert.rejects(()=>dispatch({...input,version:input.version+1,serial:8}))
+    console.log('HTTP release, missed follow-up, decline, rollback and failure pause passed')
+  }finally{lab.server.close()}
+}
 if(testing){
+  assert.equal(snapshot().sites.length,0)
+  const makeSite=()=>save({action:'site',value:crypto.randomUUID(),due:crypto.randomUUID(),access:'Both'})
+  makeSite()
+  makeSite()
+  const brief=site=>save({action:'brief',site,value:crypto.randomUUID()})
+  brief(1)
+  save({action:'Authorize brief',site:1,id:1,version:1})
+  save({action:'Submit draft',site:1,id:1,version:2,value:crypto.randomUUID()})
+  brief(1)
+  brief(2)
   const review={action:'Pass review',site:1,id:1,version:3,value:'Checked'}
   await assert.rejects(()=>dispatch({...review,provider:'Claude'}))
   await assert.rejects(()=>dispatch({action:'Run role',site:1,id:1,version:3,provider:'Codex'}))
@@ -230,9 +301,13 @@ if(testing){
   save({site:2,action:'Propose',scope:'Project',value:'Second goal'})
   save({site:2,action:'Accept proposal',id:3})
   assert.throws(()=>save({site:2,action:'Accept proposal',id:2}))
+  await rehearsal()
   console.log('Isolation, stale review and approval gates passed')
 }else{
   run("UPDATE jobs SET status='Interrupted — review before retrying' WHERE status='Running'")
+  lab.server.listen(4398,'127.0.0.1')
+  lab.schedule()
+  setInterval(()=>lab.schedule(),60000)
   const origin='http://127.0.0.1:4387'
   http.createServer(async(req,res)=>{
     res.setHeader('Cache-Control','no-store')

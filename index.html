@@ -29,7 +29,40 @@ const roles=['Strategist','Developer','Reviewer','Owner','Analyst','Archive']
 const actions=['Authorize brief','Submit draft','Pass review','Approve revision','Record findings','']
 const tabs=['Needs you','Activity','Upcoming','Backlog']
 const today=()=>new Date().toLocaleDateString('sv-SE')
+async function localRelease(button){
+ const id=Number(button.closest('section').dataset.task)
+ const action=button.textContent
+ const task=data.tasks.find(item=>item.id===id)
+ const r=task.lab
+ if(action==='Publish' && !confirm('Publish the signed revision to the local release server only?'))return
+ if(action==='Restore' && !confirm('Restore the previous verified page on the local release server and check it over HTTP?'))return
+ const value=action==='Sample'?document.getElementById('visits'+id).valueAsNumber:undefined
+ if(action==='Sample' && (!Number.isSafeInteger(value) || value<0))return alert('Enter a weekly visit count.')
+ try{
+   await post({action,value,id,version:task.version,serial:r?.serial})
+ }catch(error){alert(error.message)}
+}
+function labControls(t){
+ const r=t.lab
+ return `<section data-task="${t.id}" style="margin-top:20px;background:#edf5ed"><div class=row><h2>${esc(t.title)} · Local release lab</h2><b>${esc(r.state)}</b></div>
+ <p>Publishing affects only this task’s local page. The status link is protected.</p>
+ ${r.url?'<div class=row><a target=_blank rel=noopener href="'+r.url+'preview">Preview draft</a><a target=_blank rel=noopener href="'+r.url+'">View live page</a></div>':'<p role=alert>Local site unavailable. Check port 4398.</p>'}
+ <p>${esc(r.live)}</p>
+ ${r.state==='Blocked'?'<p role=alert>Verification failed. Publishing paused. Check the live page before recovery.</p>':''}
+ ${r.reminder && t.stage===4?'<p role=alert>'+esc(r.reminder)+' · '+t.due+'. Confirm the comparison is still relevant before running the analyst.</p>':''}
+ <div class=row><button onclick="edit('task',${t.id})">Review v${t.version}</button>
+ ${r.state!=='Blocked' && t.stage===4 && r.released!==t.version && r.live!==t.draft?'<button class=primary onclick="localRelease(this)">Publish</button>':''}
+ ${r.canRestore?'<button onclick="localRelease(this)">Restore</button>':r.state==='Blocked'?'<button onclick="localRelease(this)">Recheck</button>':''}</div>
+ ${r.investigation?'<p role=alert>Performance alert · <button onclick="edit(&quot;task&quot;,'+r.investigation+')">Investigation #'+r.investigation+'</button></p>':
+ r.state==='Verified'?'<hr><label>Simulated weekly visits<input id=visits'+t.id+' type=number min=0 step=1></label><button onclick="localRelease(this)">Sample</button><p>Two consecutive weeks below 75% of your baseline ('+r.baseline+' visits) open one investigation. Current streak: '+r.low+'</p>':''}
+ </section>`
+}
 function render(){
+ if(!data.sites.length){
+   projects.innerHTML=''
+   workspace.innerHTML='<h1>Projects</h1><p>Choose + Project to set up your first workspace.</p>'
+   return
+ }
  const project=data.sites.find(p=>p.id===site)
  projects.innerHTML=data.sites.map(p=>'<option value="'+p.id+'">'+esc(p.name)+'</option>').join('')
  projects.value=site
@@ -41,6 +74,7 @@ function render(){
  const lists=[pending,events,upcoming,tasks]
  workspace.innerHTML=`<div class=row><h1>${esc(project.name)}</h1><button class=primary style="margin-left:auto" onclick="edit('brief')">+ New brief</button></div>
  <p style="white-space:pre-line">${esc(project.goal)}</p><small>Permitted clients · ${esc(project.access)}</small>
+ ${tasks.filter(t=>t.lab).map(labControls).join('')}
  <div class=grid><section><nav>${tabs.map((name,i)=>'<button class="'+(i===tab?'active':'')+'" onclick="tab='+i+';render()">'+name+' '+lists[i].length+'</button>').join('')}</nav>
  ${lists[tab].map(item=>{
  const t=tab===1?tasks.find(t=>t.id===item.task):item
@@ -56,7 +90,7 @@ function render(){
  <button onclick="edit('Propose')">Propose a change</button>
  <hr><h2>Project vault</h2><small>${esc(project.path)}</small>
  <p>Open this folder in Obsidian. Edit the shared notes. WCAT owns the Generated folder and rebuilds handoffs there.</p>
- <hr><h2>Supervised runs</h2><button onclick="verify()">Verify clients</button><p id="checkStatus" role=status>Verification lasts one hour. Run it again after a provider pause.</p><p>Verify subscription usage before each manual run. Use fictional content. Publishing is off.</p></aside></div>`
+ <hr><h2>Supervised runs</h2><button onclick="verify()">Verify clients</button><p id="checkStatus" role=status>Verification lasts one hour. Run it again after a provider pause.</p><p>Verify subscription usage before each manual run. Publishing is restricted to the local release lab.</p></aside></div>`
 }
 async function verify(){
  if(!confirm('Test each WSL client with a small fictional prompt? Confirm both subscriptions have included usage remaining and paid overages and automatic reload are off.'))return
@@ -81,7 +115,7 @@ function edit(kind,id){
  const t=data.tasks.find(t=>t.id===id)
  problem.textContent=''
  const forms={
- site:`<h2>New fictional project</h2><label>Name<input required maxlength=80 name=value></label>
+ site:`<h2>New project</h2><label>Name<input required maxlength=80 name=value></label>
  ${['Reader, market and language','Goal, baseline and success measure','Evidence and limitations','Time zone, cadence and approval owner','Permitted tools and exclusions'].map(field=>'<label>'+field+'<input required maxlength=1200 name=profile></label>').join('')}
  <label>Who can receive project notes?<select name=access><option>Neither</option><option>Both</option><option>Claude</option><option>Codex</option></select></label><p>Review your answers before saving. Every brief needs separate authorization.</p><button class=primary>Create project</button>`,
  brief:'<h2>New brief</h2><label>Reader need, target page, evidence and proposed improvement<textarea required name=value></textarea></label><button class=primary>Add to backlog</button>',
@@ -107,13 +141,24 @@ function edit(kind,id){
        problem.textContent='This project does not allow '+fields.provider+'.'
        return
      }
-     if(!confirm('Send this fictional task, project goal and vault notes to '+fields.provider+'? Confirm included usage remains, extra charges and automatic reload are off, and the WSL subscription is active.'))return
+     if(!confirm('Send this task, project goal and vault notes to '+fields.provider+'? Confirm included usage remains, extra charges and automatic reload are off, and the WSL subscription is active.'))return
      fields.included=true
      if(action==='Run role')delete fields.value
      delete fields.due
      problem.textContent='Waiting for '+fields.provider+'…'
    }
-   if(action==='Approve revision')delete fields.value
+   if(action==='Approve revision'){
+     if(t?.lab && editor.elements.value.value.trim()){
+       problem.textContent='Clear the change request before signing off.'
+       return
+     }
+     delete fields.value
+   }
+   if(['Request changes','Run role'].includes(action)){
+     delete fields.outcome
+     delete fields.period
+     delete fields.baseline
+   }
    if(action==='Run role' && t.stage===1 && editor.elements.value.value!==t.draft){
      problem.textContent='Submit your manual edits first or reopen the saved draft to run the developer.'
      return
@@ -123,6 +168,7 @@ function edit(kind,id){
      panel.oncancel=e=>e.preventDefault()
      panel.firstElementChild.disabled=true
      await post({...fields,action,id,version:t?.version})
+     if(action==='Open lab'){edit('task',id);return}
      if(kind==='Ask strategist'){edit(kind);return}
      tab=action==='Approve revision'?2:action==='Record findings'?1:0
      panel.close()
@@ -132,6 +178,7 @@ function edit(kind,id){
  }
 }
 function taskForm(t){
+ const rehearsal=!!t.lab
  const peer=t.author==='Claude'?'Codex':'Claude'
  const history=data.events.filter(e=>e.task===t.id)
  const field=['','Markdown draft','Check sources, accessibility, search intent and accuracy','Reason for changes only','Findings or revision request',''][t.stage]
@@ -139,6 +186,8 @@ function taskForm(t){
  ${t.draft && t.stage!==1?'<h3>Preview</h3><pre>'+esc(t.draft)+'</pre>':''}
  ${t.diff?'<details open><summary>Changes from previous draft</summary><pre>'+esc(t.diff)+'</pre></details>':''}
  ${field?'<label>'+field+'<textarea name=value maxlength=16000>'+esc(t.stage===1?t.draft:'')+'</textarea></label>':''}
+ ${!rehearsal && t.stage===3?'<button>Open lab</button><p>Optional local release rehearsal. Attach this task before sign-off to enable preview, verification and rollback.</p>':''}
+ ${rehearsal && t.stage===3?'<p>Sign-off covers only this revision. Publishing requires a second click.</p><label>Intended result<input name=outcome></label><label>Baseline weekly visits<input name=baseline type=number min=1 step=1></label><label>Comparison period<input name=period></label>':''}
  ${t.stage===3?'<label>Follow-up date<input type=date name=due></label>':''}
  <div class=row>${actions[t.stage] && !(t.stage===2 && t.author && t.author!=='Owner')?'<button class=primary>'+actions[t.stage]+'</button>':''}
  ${[2,3,4].includes(t.stage)?'<button>Request changes</button>':''}</div>
@@ -159,8 +208,17 @@ projects.onchange=async()=>{
  }catch{projects.value=site;alert('Unable to load project.')}
  finally{projects.disabled=false}
 }
-fetch('/data').then(r=>r.json()).then(result=>{data=result;site=data.sites[0].id;render()}).catch(()=>workspace.textContent='Unable to load projects. Restart WCAT and reload.')
-setInterval(()=>{
- if(!panel.open && tab===0 && data)render()
+fetch('/data').then(r=>r.json()).then(result=>{data=result;site=data.site;render()}).catch(()=>workspace.textContent='Unable to load projects. Restart WCAT and reload.')
+setInterval(async()=>{
+ if(!panel.open && site && data && !document.querySelector("details[open]") && document.activeElement===document.body){
+   const selected=site
+   try{
+     const next=await fetch('/data?site='+selected).then(r=>r.json())
+     if(!panel.open && site===selected && !document.querySelector("details[open]") && document.activeElement===document.body){
+       data=next
+       render()
+     }
+   }catch{console.warn('Follow-up refresh paused')}
+ }
 },60000)
 </script></html>
