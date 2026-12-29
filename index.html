@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>WCAT • Editorial workspace</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f6ef;color:#193b35;font:15px/1.6 "Segoe UI",sans-serif}
+header,.row,article,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{background:#103831;color:white;padding:18px 5%}header strong{letter-spacing:3px;font-size:21px}header span{margin-left:auto}
+main{max-width:1280px;margin:auto;padding:32px 5%}
+button,select,input,textarea{padding:9px 14px;border-radius:8px;border:1px solid #ccd8d0;color:#193b35;background:white;font:inherit}
+button,select,summary{cursor:pointer}button:hover{background:#e3efe6;color:#123829}
+.primary,.active{background:#14604e;color:white}h1{font:42px Georgia;margin:0}h2{font-size:19px;margin:0 0 12px}
+.grid{display:grid;grid-template-columns:2fr 1fr;gap:22px;margin-top:24px}
+section,aside,dialog{padding:23px;background:white;border:1px solid #dae2d9;border-radius:16px;min-width:0;align-self:start}
+article{padding:18px 0;border-bottom:1px solid #e6eae4}article button{text-align:left;flex:1;border:0;padding:4px;font-weight:600}
+small,p{color:#586c65}small{font-size:13px}b{background:#fff0cf;color:#784d08;border-radius:7px;padding:4px 10px;font-size:13px}
+input,textarea{width:100%;margin:6px 0 15px}textarea{min-height:145px}
+pre{white-space:pre-wrap;font:inherit;background:#f5f7f3;padding:14px}dialog{width:min(720px,96vw);color:inherit}dialog::backdrop{background:#14363080}
+hr{border:0;border-top:1px solid #dde4dc;margin:22px 0}body{overflow-wrap:anywhere}
+@media(max-width:760px){.grid{grid-template-columns:1fr}h1{font-size:32px}main{padding:20px 3%}section,aside{padding:14px}}
+</style>
+<header><strong>WCAT</strong><select aria-label="Project" id="projects"></select><button onclick="edit('site')">+ Project</button><span>● Local workspace · Owner approval</span></header>
+<main id="workspace"></main>
+<dialog id="panel"><button style="float:right" onclick="panel.close()">Close</button><form id="editor"></form><p id="problem" role="alert"></p></dialog>
+<script>
+let data,site,tab=0
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+const stages=['Needs authorization','Writing','In review','Needs sign-off','Follow-up','Complete']
+const roles=['Strategist','Developer','Reviewer','Owner','Analyst','Archive']
+const actions=['Authorize brief','Submit draft','Pass review','Approve revision','Record findings','']
+const tabs=['Needs you','Activity','Upcoming','Backlog']
+const today=()=>new Date().toLocaleDateString('sv-SE')
+function render(){
+ const project=data.sites.find(p=>p.id===site)
+ projects.innerHTML=data.sites.map(p=>'<option value="'+p.id+'">'+esc(p.name)+'</option>').join('')
+ projects.value=site
+ const tasks=data.tasks.filter(t=>t.site===site)
+ const events=data.events.filter(e=>tasks.some(t=>t.id===e.task))
+ const upcoming=tasks.filter(t=>t.stage===4).sort((a,b)=>a.due.localeCompare(b.due))
+ const pending=tasks.filter(t=>t.stage<4 || t.stage===4 && t.due<=today())
+ const jobs=data.jobs.filter(j=>tasks.some(t=>t.id===j.task))
+ const lists=[pending,events,upcoming,tasks]
+ workspace.innerHTML=`<div class=row><h1>${esc(project.name)}</h1><button class=primary style="margin-left:auto" onclick="edit('brief')">+ New brief</button></div>
+ <p style="white-space:pre-line">${esc(project.goal)}</p><small>Permitted clients · ${esc(project.access)}</small>
+ <div class=grid><section><nav>${tabs.map((name,i)=>'<button class="'+(i===tab?'active':'')+'" onclick="tab='+i+';render()">'+name+' '+lists[i].length+'</button>').join('')}</nav>
+ ${lists[tab].map(item=>{
+ const t=tab===1?tasks.find(t=>t.id===item.task):item
+ return `<article><button onclick="edit('task',${t.id})">${esc(t.title)}<br><small>${tab===1?esc(item.action)+' · '+item.at+' UTC':roles[t.stage]+' · v'+t.version+' · '+['','High','Normal','Low'][t.priority||2]+' '+t.due}</small></button><b>${t.stage===4&&t.due<=today()?'Check due':stages[t.stage]}</b></article>`
+ }).join('')||'<p>No items here.</p>'}
+ <h2 style="margin-top:24px">Provider runs</h2>
+ ${jobs.length?'<p role=status>'+esc(jobs[0].role)+' · '+esc(jobs[0].status)+'</p>':''}
+ ${jobs.map(j=>'<details><summary>'+esc(j.provider)+' · '+esc(j.role)+' · #'+j.task+' · '+j.at+' UTC</summary><p>'+esc(j.status)+'</p><pre>'+esc(j.output)+'</pre></details>').join('')||'<p>No runs requested.</p>'}
+ </section><aside><h2>Strategist</h2>
+ <button onclick="edit('Ask strategist')">Open conversation</button>
+ <hr><h2>Change requests</h2>
+ ${data.proposals.filter(p=>p.site===site).map(p=>'<details><summary style="color:'+(p.scope==='Project'?'#2359ab':'#713699')+'">'+p.scope+' · '+p.status+'</summary><pre>'+esc(p.description)+'</pre>'+(p.status==='Pending'?'<button onclick="decide('+p.id+',true)">Accept proposal</button> <button onclick="decide('+p.id+',false)">Decline proposal</button>':'')+'</details>').join('')}
+ <button onclick="edit('Propose')">Propose a change</button>
+ <hr><h2>Project vault</h2><small>${esc(project.path)}</small>
+ <p>Open this folder in Obsidian. Edit the shared notes. WCAT owns the Generated folder and rebuilds handoffs there.</p>
+ <hr><h2>Supervised runs</h2><button onclick="verify()">Verify clients</button><p id="checkStatus" role=status>Verification lasts one hour. Run it again after a provider pause.</p><p>Verify subscription usage before each manual run. Use fictional content. Publishing is off.</p></aside></div>`
+}
+async function verify(){
+ if(!confirm('Test each WSL client with a small fictional prompt? Confirm both subscriptions have included usage remaining and paid overages and automatic reload are off.'))return
+ checkStatus.textContent='Checking both clients…'
+ try{
+   await post({action:'Verify clients',included:true})
+   checkStatus.textContent='Both clients verified for one hour.'
+ }catch(error){checkStatus.textContent=error.message}
+}
+async function post(input){
+ const response=await fetch('/data',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...input,site})})
+ if(!response.ok)throw Error(await response.text())
+ data=await response.json()
+ site=data.site
+ render()
+}
+async function decide(id,accept){
+ try{await post({action:accept?'Accept proposal':'Decline proposal',id})}
+ catch(error){alert(error.message)}
+}
+function edit(kind,id){
+ const t=data.tasks.find(t=>t.id===id)
+ problem.textContent=''
+ const forms={
+ site:`<h2>New fictional project</h2><label>Name<input required maxlength=80 name=value></label>
+ ${['Reader, market and language','Goal, baseline and success measure','Evidence and limitations','Time zone, cadence and approval owner','Permitted tools and exclusions'].map(field=>'<label>'+field+'<input required maxlength=1200 name=profile></label>').join('')}
+ <label>Who can receive project notes?<select name=access><option>Neither</option><option>Both</option><option>Claude</option><option>Codex</option></select></label><p>Review your answers before saving. Every brief needs separate authorization.</p><button class=primary>Create project</button>`,
+ brief:'<h2>New brief</h2><label>Reader need, target page, evidence and proposed improvement<textarea required name=value></textarea></label><button class=primary>Add to backlog</button>',
+ Propose:'<h2>Request approval</h2><label>Scope<select name=scope><option>Project</option><option>Framework</option></select></label><p>Approved project text replaces the goal and returns active drafts to writing. Framework approval records a decision for manual implementation.</p><label>Proposed text<textarea required name=value></textarea></label><button class=primary>Submit proposal</button>',
+ 'Ask strategist':`<h2>Strategist · Project conversation</h2>
+ ${data.messages.filter(m=>m.site===site).reverse().map(m=>'<p><strong>'+esc(m.question)+'</strong></p><pre>'+esc(m.answer)+'</pre>').join('')}
+ <label>Ask a question<input name=value required></label><button>Local status</button><p>Local commands: goal, next, upcoming.</p><select name=provider><option>Codex</option><option>Claude</option></select> <button class=primary>Consult</button>`
+ }
+ editor.innerHTML=forms[kind]||taskForm(t)
+ if(!panel.open)panel.showModal()
+ editor.onsubmit=async event=>{
+   event.preventDefault()
+   const action=(t || event.submitter.textContent==='Consult')?event.submitter.textContent:kind
+   const fields=Object.fromEntries(new FormData(editor))
+   if(action==='site'){
+     fields.due=[...editor.querySelectorAll('[name=profile]')].map(input=>input.parentNode.textContent+': '+input.value).join('\n')
+     delete fields.profile
+   }
+   if(!['Run role','Consult'].includes(action))delete fields.provider
+   else{
+     const access=data.sites.find(p=>p.id===site).access
+     if(access==='Neither' || (['Claude','Codex'].includes(access) && access!==fields.provider)){
+       problem.textContent='This project does not allow '+fields.provider+'.'
+       return
+     }
+     if(!confirm('Send this fictional task, project goal and vault notes to '+fields.provider+'? Confirm included usage remains, extra charges and automatic reload are off, and the WSL subscription is active.'))return
+     fields.included=true
+     if(action==='Run role')delete fields.value
+     delete fields.due
+     problem.textContent='Waiting for '+fields.provider+'…'
+   }
+   if(action==='Approve revision')delete fields.value
+   if(action==='Run role' && t.stage===1 && editor.elements.value.value!==t.draft){
+     problem.textContent='Submit your manual edits first or reopen the saved draft to run the developer.'
+     return
+   }
+   try{
+     editor.querySelectorAll('button').forEach(b=>b.disabled=true)
+     panel.oncancel=e=>e.preventDefault()
+     panel.firstElementChild.disabled=true
+     await post({...fields,action,id,version:t?.version})
+     if(kind==='Ask strategist'){edit(kind);return}
+     tab=action==='Approve revision'?2:action==='Record findings'?1:0
+     panel.close()
+     render()
+   }catch(error){problem.textContent=error.message}
+   finally{panel.oncancel=null;panel.firstElementChild.disabled=false;editor.querySelectorAll('button').forEach(b=>b.disabled=false)}
+ }
+}
+function taskForm(t){
+ const peer=t.author==='Claude'?'Codex':'Claude'
+ const history=data.events.filter(e=>e.task===t.id)
+ const field=['','Markdown draft','Check sources, accessibility, search intent and accuracy','Reason for changes only','Findings or revision request',''][t.stage]
+ return `<h2>${esc(t.title)}</h2><p>${roles[t.stage]} · v${t.version} · ${stages[t.stage]} ${t.due}</p>
+ ${t.draft && t.stage!==1?'<h3>Preview</h3><pre>'+esc(t.draft)+'</pre>':''}
+ ${t.diff?'<details open><summary>Changes from previous draft</summary><pre>'+esc(t.diff)+'</pre></details>':''}
+ ${field?'<label>'+field+'<textarea name=value maxlength=16000>'+esc(t.stage===1?t.draft:'')+'</textarea></label>':''}
+ ${t.stage===3?'<label>Follow-up date<input type=date name=due></label>':''}
+ <div class=row>${actions[t.stage] && !(t.stage===2 && t.author && t.author!=='Owner')?'<button class=primary>'+actions[t.stage]+'</button>':''}
+ ${[2,3,4].includes(t.stage)?'<button>Request changes</button>':''}</div>
+ ${t.stage===0?'<label>Priority<select name=priority><option value=1>High</option><option value=2>Normal</option><option value=3>Low</option></select></label><button>Rank</button>':''}
+ ${[0,1,2,4].includes(t.stage)?'<hr><label>Provider<select name=provider>'+(t.stage===2 && t.author!=='Owner'?'<option>'+peer+'</option>':'<option>Codex</option><option>Claude</option>')+'</select></label> <button>Run role</button>':''}
+ ${history[0] && /note|review|changes/i.test(history[0].action)?'<h3>Latest handoff</h3><pre>'+esc(history[0].revision)+'</pre>':''}
+ <h3>Revision history</h3>${history.map(e=>'<details><summary>'+esc(e.action)+' · '+e.at+' UTC</summary><pre>'+esc(e.revision)+'</pre></details>').join('')}`
+}
+projects.onchange=async()=>{
+ projects.disabled=true
+ try{
+   const response=await fetch('/data?site='+Number(projects.value))
+   const result=await response.json()
+   data=result
+   site=result.site
+   tab=0
+   render()
+ }catch{projects.value=site;alert('Unable to load project.')}
+ finally{projects.disabled=false}
+}
+fetch('/data').then(r=>r.json()).then(result=>{data=result;site=data.sites[0].id;render()}).catch(()=>workspace.textContent='Unable to load projects. Restart WCAT and reload.')
+setInterval(()=>{
+ if(!panel.open && tab===0 && data)render()
+},60000)
+</script></html>

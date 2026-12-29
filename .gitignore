@@ -1,0 +1,8 @@
+WCAT-local-handoff.md
+*.sqlite*
+*.db
+*.log
+.env*
+__pycache__/
+node_modules/
+Vaults/

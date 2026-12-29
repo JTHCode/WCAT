@@ -1,0 +1,267 @@
+import {knowledge,handoff,vault,compare} from './workflow.mjs'
+import {request,invoke} from './roles.mjs'
+import http from 'node:http'
+import {DatabaseSync} from 'node:sqlite'
+import {readFileSync} from 'node:fs'
+import {join} from 'node:path'
+import assert from 'node:assert/strict'
+
+const testing = process.argv.includes('--test')
+const db = new DatabaseSync(testing ? ':memory:' : join(process.env.LOCALAPPDATA,'WCAT-local.sqlite'))
+db.exec(`CREATE TABLE IF NOT EXISTS sites(id INTEGER PRIMARY KEY, name TEXT UNIQUE, goal TEXT);
+CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, site INTEGER REFERENCES sites, title TEXT, stage INTEGER DEFAULT 0, draft TEXT DEFAULT '', due TEXT DEFAULT '', version INTEGER DEFAULT 1);
+CREATE TABLE IF NOT EXISTS events(task INTEGER REFERENCES tasks, at TEXT DEFAULT CURRENT_TIMESTAMP, action TEXT, revision TEXT);`)
+db.exec(`CREATE TABLE IF NOT EXISTS messages(site INTEGER REFERENCES sites, question TEXT, answer TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS permissions(site INTEGER PRIMARY KEY REFERENCES sites, allowed TEXT);
+CREATE TABLE IF NOT EXISTS proposals(id INTEGER PRIMARY KEY, site INTEGER REFERENCES sites, scope TEXT, description TEXT, status TEXT DEFAULT 'Pending');
+CREATE TABLE IF NOT EXISTS queue(task INTEGER PRIMARY KEY REFERENCES tasks, priority INTEGER, author TEXT);
+CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, role TEXT, provider TEXT, status TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP, output TEXT DEFAULT '');`)
+const run = (sql,...args)=>db.prepare(sql).run(...args)
+const all = (sql,...args)=>db.prepare(sql).all(...args)
+function clean(value){
+  assert(typeof value==='string' && value.trim() && value.length<=16000)
+  return value.trim()
+}
+function change({action,site,id,version,value,due,scope,priority,provider,access}){
+  if(action==='site'){
+    assert(clean(value).length<=80)
+    const result=run('INSERT INTO sites(name,goal) VALUES(?,?)',clean(value),clean(due))
+    const allowed=access??'Both'
+    assert(['Neither','Both','Claude','Codex'].includes(allowed))
+    run('INSERT INTO permissions VALUES(?,?)',result.lastInsertRowid,allowed)
+    return result.lastInsertRowid
+  }
+  const project=all('SELECT * FROM sites WHERE id=?',site)[0]
+  assert(project)
+  if(action==='Ask strategist'){
+    const waiting=all('SELECT title,stage,due FROM tasks LEFT JOIN queue ON tasks.id=queue.task WHERE site=? AND stage<5 ORDER BY coalesce(priority,2),tasks.id DESC',site)
+    const question=clean(value)
+    const next=['Authorize a brief','Prepare a draft','Review the draft','Approve the reviewed revision','Check results']
+    const list=waiting.filter(t=>!t.due || t.due<=new Date().toLocaleDateString('sv-SE'))
+    const answer=/goal|audience/i.test(question)?project.goal:
+      /upcoming|due/i.test(question)?waiting.filter(t=>t.due).map(t=>t.due+' '+t.title).join('\n')||'No follow-ups scheduled.':
+      /next|status|backlog/i.test(question)?list.map(t=>next[t.stage]+' — '+t.title).join('\n')||'No pending work.':
+      'Local commands: goal, next, upcoming. Live strategy requires verified provider access.'
+    run('INSERT INTO messages VALUES(?,?,?,CURRENT_TIMESTAMP)',site,question,answer)
+    return site
+  }
+  if(action==='Propose'){
+    assert(['Project','Framework'].includes(scope))
+    run('INSERT INTO proposals(site,scope,description) VALUES(?,?,?)',site,scope,clean(value))
+    return site
+  }
+  if(['Accept proposal','Decline proposal'].includes(action)){
+    const proposal=all("SELECT * FROM proposals WHERE id=? AND site=? AND status='Pending'",id,site)[0]
+    assert(proposal)
+    if(action==='Accept proposal' && proposal.scope==='Project'){
+      run("UPDATE proposals SET status='Superseded' WHERE site=? AND scope='Project' AND status='Pending' AND id<>?",site,id)
+      run("INSERT INTO events(task,action,revision) SELECT id,'Project change required a rewrite',? FROM tasks WHERE site=? AND stage BETWEEN 1 AND 4",proposal.description,site)
+      run('UPDATE sites SET goal=? WHERE id=?',proposal.description,site)
+      run('UPDATE tasks SET stage=1,due=?,version=version+1 WHERE site=? AND stage BETWEEN 1 AND 4','',site)
+    }
+    run('UPDATE proposals SET status=? WHERE id=?',action==='Decline proposal'?'Declined':'Approved',id)
+    return site
+  }
+  if(action==='brief'){
+    id=run('INSERT INTO tasks(site,title) VALUES(?,?)',site,clean(value)).lastInsertRowid
+  }else{
+    const task=all('SELECT * FROM tasks WHERE site=? AND id=? AND version=?',site,id,version)[0]
+    assert(task)
+    let {stage,draft}=task
+    if(action==='Rank'){
+      assert(stage===0 && [1,2,3].includes(Number(priority)))
+      run('INSERT INTO queue(task,priority) VALUES(?,?) ON CONFLICT(task) DO UPDATE SET priority=excluded.priority',id,Number(priority))
+      value=String(priority)
+    }else if(action==='Authorize brief' && stage===0) stage=1
+    else if(action==='Submit draft' && stage===1){
+      run('INSERT INTO queue(task,author) VALUES(?,?) ON CONFLICT(task) DO UPDATE SET author=excluded.author',id,provider||'Owner')
+      draft=clean(value)
+      stage=2
+    }else if(action==='Request changes' && [2,3,4].includes(stage)){
+      value=clean(value)
+      stage=1
+    }else if(action==='Pass review' && stage===2){
+      const author=all('SELECT author FROM queue WHERE task=?',id)[0]?.author
+      assert(!author || author==='Owner' || provider && provider!==author)
+      value=clean(value)
+      stage=3
+    }else if(action==='Approve revision' && stage===3){
+      assert(/^\d{4}-\d\d-\d\d$/.test(due) && new Date(due).toISOString().startsWith(due))
+      value=due
+      stage=4
+    }else if(action==='Record findings' && stage===4){
+      value=clean(value)
+      stage=5
+    }else throw Error()
+    run('UPDATE tasks SET stage=?,draft=?,due=?,version=version+1 WHERE id=?',stage,draft,stage===4?due:'',id)
+  }
+  run('INSERT INTO events(task,action,revision) VALUES(?,?,?)',id,action,value||due||'')
+  return site
+}
+function save(input){
+  db.exec('BEGIN IMMEDIATE')
+  try{
+    const result=change(input)
+    db.exec('COMMIT')
+    return result
+  }catch(error){
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
+if(!all('SELECT id FROM sites').length){
+  save({action:'site',value:'PaperGrove',due:'Help gift shoppers choose stationery with confidence. Use a warm, understated voice.'})
+  save({action:'site',value:'Lantern Bay',due:'Help first-time visitors plan a quiet weekend on the coast.'})
+  save({action:'brief',site:1,value:'Choosing a notebook as a gift'})
+  save({action:'Authorize brief',site:1,id:1,version:1})
+  save({action:'Submit draft',site:1,id:1,version:2,value:'A notebook for a friend\n\nFor someone going through a hard time, a blank page can be an invitation without an obligation. Choose a notebook that opens flat, with room for small reminders, sketches or a few words.\n\nA note inside the cover can be as simple as “For whenever you feel like writing.”'})
+  save({action:'brief',site:1,value:'A guide to recycled wrapping paper'})
+  save({action:'brief',site:2,value:'A weekend on the harbor trail'})
+}
+function snapshot(site){
+  const sites=all('SELECT id,name FROM sites ORDER BY id')
+  site??=sites[0].id
+  const project=sites.find(p=>p.id===site)
+  assert(project)
+  project.goal=all('SELECT goal FROM sites WHERE id=?',site)[0].goal
+  const tasks=all('SELECT tasks.*,priority,author FROM tasks LEFT JOIN queue ON task=tasks.id WHERE tasks.site=? ORDER BY coalesce(priority,2),tasks.id DESC',site)
+  const events=all('SELECT * FROM events WHERE task IN (SELECT id FROM tasks WHERE site=?) ORDER BY rowid DESC',site)
+  project.access=all('SELECT allowed FROM permissions WHERE site=?',site)[0]?.allowed||'Confirm each run'
+  project.path=vault(site)
+  knowledge(site)
+  for(const task of tasks){
+    const history=events.filter(e=>e.task===task.id)
+    const drafts=history.filter(e=>e.action==='Submit draft')
+    task.diff=drafts.length>1?compare(drafts[1].revision,drafts[0].revision):''
+    handoff(task,history.reverse())
+  }
+  return {site,sites,tasks,events,messages:all('SELECT * FROM messages WHERE site=? ORDER BY rowid DESC',site),proposals:all('SELECT * FROM proposals WHERE site=? ORDER BY id DESC',site),jobs:all('SELECT * FROM jobs WHERE task IN (SELECT id FROM tasks WHERE site=?) ORDER BY id DESC',site)}
+}
+async function launch({site,id,version,provider,included}){
+  const task=all('SELECT tasks.*,author FROM tasks LEFT JOIN queue ON task=tasks.id WHERE tasks.site=? AND tasks.id=? AND version=?',site,id,version)[0]
+  assert(task && ['Claude','Codex'].includes(provider))
+  const role=['Strategist','Developer','Reviewer',null,'Analyst'][task.stage]
+  assert(role && (role!=='Reviewer'||provider!==task.author))
+  assert(included===true)
+  assert(!all("SELECT id FROM jobs WHERE status='Running'").length)
+  const job=run('INSERT INTO jobs(task,role,provider,status) VALUES(?,?,?,?)',id,role,provider,'Running').lastInsertRowid
+  let status='Waiting for verified access. Check plan, sign-in and isolation before retrying.'
+  let output=''
+  try{
+    const project=all('SELECT * FROM sites WHERE id=?',site)[0]
+    const notes=knowledge(site)
+    const history=all('SELECT * FROM events WHERE task=? ORDER BY rowid',id)
+    const backlog=all('SELECT title FROM tasks WHERE site=? AND stage=0',site).map(t=>t.title)
+    output=clean(await request(role,provider,project,task,history,backlog))
+    const current=all('SELECT version FROM tasks WHERE site=? AND id=?',site,id)[0]
+    if(current.version!==version || knowledge(site)!==notes || all('SELECT goal FROM sites WHERE id=?',site)[0].goal!==project.goal){
+      status='Outdated result discarded'
+      output=''
+    }else{
+      const action=['Strategy note','Submit draft',/^PASS\s/i.test(output)?'Pass review':'Request changes',null,'Analysis note'][task.stage]
+      if(task.stage===0 || task.stage===4){
+        run('INSERT INTO events(task,action,revision) VALUES(?,?,?)',id,action,output)
+      }else save({site,id,version,action,value:output,provider})
+      status=action+' · input v'+version
+    }
+  }catch{
+    output=''
+  }
+  run('UPDATE jobs SET status=?,output=? WHERE id=?',status,output,job)
+  return site
+}
+let busy=false
+async function dispatch(input){
+  if(!['Run role','Verify clients','Consult'].includes(input.action)){
+    assert(!('provider' in input))
+    return save(input)
+  }
+  assert(!busy && input.included===true)
+  const access=all('SELECT allowed FROM permissions WHERE site=?',input.site)[0]
+  if(input.action!=='Verify clients' && access)assert(['Both',input.provider].includes(access.allowed))
+  busy=true
+  try{
+    if(input.action==='Run role')return await launch(input)
+    const {site,provider,value}=input
+    const project=all('SELECT * FROM sites WHERE id=?',site)[0]
+    assert(project)
+    if(input.action==='Verify clients'){
+      await invoke(['verify'])
+    }else{
+      assert(['Codex','Claude'].includes(provider))
+      const question=clean(value)
+      const history=all('SELECT question,answer FROM messages WHERE site=? ORDER BY rowid DESC LIMIT 5',site).reverse()
+      const backlog=all('SELECT title,stage,due,priority FROM tasks LEFT JOIN queue ON task=tasks.id WHERE site=? ORDER BY coalesce(priority,2),tasks.id DESC',site)
+      const answer=clean(await request('Conversation',provider,project,{question},history,backlog.map(t=>JSON.stringify(t))))
+      run('INSERT INTO messages VALUES(?,?,?,CURRENT_TIMESTAMP)',site,question,provider+' · '+answer)
+    }
+    return site
+  }finally{
+    busy=false
+  }
+}
+if(testing){
+  const review={action:'Pass review',site:1,id:1,version:3,value:'Checked'}
+  await assert.rejects(()=>dispatch({...review,provider:'Claude'}))
+  await assert.rejects(()=>dispatch({action:'Run role',site:1,id:1,version:3,provider:'Codex'}))
+  assert.throws(()=>save({...review,site:2}))
+  assert.throws(()=>save({...review,action:'Approve revision'}))
+  save(review)
+  assert.throws(()=>save(review))
+  save({...review,action:'Request changes',version:4})
+  assert.throws(()=>save({...review,action:'Approve revision',version:5,due:'2027-01-01'}))
+  assert(snapshot(1).tasks.every(t=>t.site===1))
+  await assert.rejects(()=>launch({site:2,id:1,version:5,provider:'Claude'}))
+  save({site:1,action:'Propose',scope:'Framework',value:'Update test'})
+  save({site:1,id:1,action:'Accept proposal'})
+  assert.throws(()=>save({site:1,id:1,action:'Accept proposal'}))
+  assert(compare('a\nb','a\nc')==='- b\n+ c')
+  assert(snapshot(2).events.every(e=>e.task===3))
+  const restricted=save({action:'site',value:'Local only',due:'No external tools',access:'Neither'})
+  await assert.rejects(()=>dispatch({site:restricted,action:'Consult',value:'goal',provider:'Claude',included:true}))
+  save({action:'Submit draft',site:1,id:1,version:5,value:'Alternate text',provider:'Codex'})
+  assert.throws(()=>save({...review,version:6}))
+  assert.throws(()=>save({...review,version:6,provider:'Codex'}))
+  save({...review,version:6,provider:'Claude'})
+  save({...review,version:7,action:'Approve revision',due:'2028-02-01'})
+  save({...review,version:8,action:'Request changes'})
+  assert.throws(()=>save({...review,version:9,action:'Approve revision',due:'2028-02-01'}))
+  save({site:2,action:'Propose',scope:'Project',value:'First goal'})
+  save({site:2,action:'Propose',scope:'Project',value:'Second goal'})
+  save({site:2,action:'Accept proposal',id:3})
+  assert.throws(()=>save({site:2,action:'Accept proposal',id:2}))
+  console.log('Isolation, stale review and approval gates passed')
+}else{
+  run("UPDATE jobs SET status='Interrupted — review before retrying' WHERE status='Running'")
+  const origin='http://127.0.0.1:4387'
+  http.createServer(async(req,res)=>{
+    res.setHeader('Cache-Control','no-store')
+    res.setHeader('Content-Security-Policy',"default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+    try{
+      assert(req.headers.host==='127.0.0.1:4387')
+      if(req.method==='GET' && req.url==='/'){
+        res.setHeader('Content-Type','text/html; charset=utf-8')
+        return res.end(readFileSync('index.html'))
+      }
+      const url=new URL(req.url,origin)
+      assert(url.pathname==='/data')
+      let site=url.searchParams.has('site')?Number(url.searchParams.get('site')):undefined
+      if(req.method==='POST'){
+        assert(req.headers.origin===origin && req.headers['content-type']==='application/json')
+        let body=''
+        req.setEncoding('utf8')
+        for await(const part of req){body+=part;assert(body.length<100000)}
+        const input=JSON.parse(body)
+        assert(input && typeof input.action==='string')
+        if(input.action!=='site')assert(Number.isSafeInteger(input.site))
+        if(input.id!==undefined)assert(Number.isSafeInteger(input.id))
+        if(input.version!==undefined)assert(Number.isSafeInteger(input.version))
+        site=await dispatch(input)
+      }else assert(req.method==='GET')
+      res.setHeader('Content-Type','application/json')
+      res.end(JSON.stringify(snapshot(site)))
+    }catch(error){
+      if(error.message==='Paused')return res.writeHead(503).end('Provider paused. Check Ubuntu sign-in, plan and included limits, then verify clients again.')
+      res.writeHead(400).end('Check the inputs, duplicate project names or outdated revision. Reload before retrying.')}
+  }).listen(4387,'127.0.0.1',()=>console.log(origin))
+}
