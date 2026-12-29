@@ -3,7 +3,7 @@ import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import assert from 'node:assert/strict'
 
-export const root=process.argv.includes('--test')?mkdtempSync(join(tmpdir(),'wcat-')):join(process.env.LOCALAPPDATA,'WCAT','Vaults')
+export const root=process.argv.includes('--test')?mkdtempSync(join(tmpdir(),'wcat-')):join(process.env.LOCALAPPDATA || process.env.HOME,'WCAT','Vaults')
 export function vault(site){
   assert(Number.isSafeInteger(site) && site>0)
   const dir=join(root,String(site))
@@ -21,9 +21,14 @@ export function knowledge(site){
     return readFileSync(path,'utf8')
   }).join('\n')
 }
-export function handoff(task,events){
+export function handoff(task,events,compact=false){
   const next=['Owner authorization','Draft','Independent review','Owner approval','Measure results','Closed'][task.stage]
+  if(compact){
+    const lastDraft=events.findLastIndex(e=>e.action==='Submit draft')
+    events=events.filter((e,i)=>i>=lastDraft || !['Submit draft','Release started','Restore started'].includes(e.action))
+  }
   const note=['# '+task.title,'Revision '+task.version,'Next: '+next,...events.map(e=>'## '+e.action+' · '+e.at+' UTC\n'+e.revision)].join('\n\n')
+  if(compact)return note
   const folder=join(vault(task.site),'Generated')
   mkdirSync(folder,{recursive:true})
   assert(!lstatSync(folder).isSymbolicLink())

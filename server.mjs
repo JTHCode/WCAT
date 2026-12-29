@@ -1,14 +1,15 @@
 import {publishing} from './release.mjs'
 import {knowledge,handoff,vault,compare} from './workflow.mjs'
 import {request,invoke} from './roles.mjs'
+import {createHash} from 'node:crypto'
 import http from 'node:http'
 import {DatabaseSync} from 'node:sqlite'
-import {readFileSync} from 'node:fs'
+import {readFileSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import assert from 'node:assert/strict'
 
 const testing = process.argv.includes('--test')
-const db = new DatabaseSync(testing ? ':memory:' : join(process.env.LOCALAPPDATA,'WCAT-local.sqlite'))
+const db = new DatabaseSync(testing ? ':memory:' : join(process.env.LOCALAPPDATA || process.env.HOME,'WCAT-local.sqlite'))
 db.exec(`CREATE TABLE IF NOT EXISTS sites(id INTEGER PRIMARY KEY, name TEXT UNIQUE, goal TEXT);
 CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, site INTEGER REFERENCES sites, title TEXT, stage INTEGER DEFAULT 0, draft TEXT DEFAULT '', due TEXT DEFAULT '', version INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS events(task INTEGER REFERENCES tasks, at TEXT DEFAULT CURRENT_TIMESTAMP, action TEXT, revision TEXT);`)
@@ -19,21 +20,63 @@ CREATE TABLE IF NOT EXISTS queue(task INTEGER PRIMARY KEY REFERENCES tasks, prio
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, role TEXT, provider TEXT, status TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP, output TEXT DEFAULT '');`)
 const run = (sql,...args)=>db.prepare(sql).run(...args)
 const all = (sql,...args)=>db.prepare(sql).all(...args)
+const labels=['Reader, market and language','Goal, baseline and success measure','Evidence and limitations','Time zone, cadence and approval owner','Permitted tools and exclusions','Brand voice']
+db.exec(`CREATE TABLE IF NOT EXISTS profile(site INTEGER REFERENCES sites,field TEXT,value TEXT,PRIMARY KEY(site,field));
+CREATE TABLE IF NOT EXISTS reviews(task INTEGER PRIMARY KEY REFERENCES tasks,context TEXT);`)
+if(!all('PRAGMA table_info(proposals)').some(c=>c.name==='field')){
+  db.exec('BEGIN; ALTER TABLE proposals ADD COLUMN field TEXT; ALTER TABLE proposals ADD COLUMN prior TEXT; COMMIT')
+}
+function fields(site){
+  return Object.fromEntries(all('SELECT field,value FROM profile WHERE site=?',site).map(r=>[r.field,r.value]))
+}
+function describe(project,profile=fields(project.id)){
+  return [project.goal,...labels.filter(k=>profile[k]).map(k=>k+': '+profile[k])].filter(Boolean).join('\n')
+}
+// Preserve unstructured legacy text verbatim. Split only complete, recognizable onboarding forms.
+for(const project of all("SELECT * FROM sites WHERE goal<>'' AND NOT EXISTS(SELECT 1 FROM profile WHERE site=sites.id)")){
+  const lines=project.goal.split('\n')
+  if(lines.length===5 && lines.every((l,i)=>l.startsWith(labels[i]+': '))){
+    db.exec('BEGIN')
+    lines.forEach((l,i)=>run('INSERT INTO profile VALUES(?,?,?)',project.id,labels[i],l.slice(labels[i].length+2)))
+    run("UPDATE sites SET goal='' WHERE id=?",project.id)
+    db.exec('COMMIT')
+  }
+}
+function context(site){
+  const project=all('SELECT * FROM sites WHERE id=?',site)[0]
+  return createHash('sha256').update(JSON.stringify([describe(project),knowledge(site)])).digest('hex')
+}
+function checkReview(site,id){
+  if(all('SELECT context FROM reviews WHERE task=?',id)[0]?.context!==context(site))
+    throw new Error('Editorial context changed or review predates upgrade. Request changes and review again.')
+}
+function message(error){
+  if(error instanceof Error && /^(Editorial context|Proposal is outdated|Context too large|Provider paused|Invalid reporting week)/.test(error.message))return error.message
+  return 'Check inputs, project permissions, duplicate names or stale revisions. Reload before retrying.'
+}
 function clean(value){
   assert(typeof value==='string' && value.trim() && value.length<=16000)
   return value.trim()
 }
-function change({action,site,id,version,value,due,scope,priority,provider,access,outcome,baseline,period}){
+function change({action,site,id,version,value,due,scope,profile,field,priority,provider,access,outcome,baseline,period}){
   if(action==='site'){
     assert(clean(value).length<=80)
-    const result=run('INSERT INTO sites(name,goal) VALUES(?,?)',clean(value),clean(due))
-    const allowed=access??'Both'
+    const result=run('INSERT INTO sites(name,goal) VALUES(?,?)',clean(value),profile?'':clean(due))
+    if(profile){
+      assert(Array.isArray(profile) && profile.length===5)
+      profile.forEach((v,i)=>{
+        assert(clean(v).length<=1200)
+        run('INSERT INTO profile VALUES(?,?,?)',result.lastInsertRowid,labels[i],clean(v))
+      })
+    }
+    const allowed=access??'Neither'
     assert(['Neither','Both','Claude','Codex'].includes(allowed))
     run('INSERT INTO permissions VALUES(?,?)',result.lastInsertRowid,allowed)
     return result.lastInsertRowid
   }
   const project=all('SELECT * FROM sites WHERE id=?',site)[0]
   assert(project)
+  project.goal=describe(project)
   if(action==='Ask strategist'){
     const waiting=all('SELECT title,stage,due FROM tasks LEFT JOIN queue ON tasks.id=queue.task WHERE site=? AND stage<5 ORDER BY coalesce(priority,2),tasks.id DESC',site)
     const question=clean(value)
@@ -48,17 +91,19 @@ function change({action,site,id,version,value,due,scope,priority,provider,access
   }
   if(action==='Propose'){
     assert(['Project','Framework'].includes(scope))
-    run('INSERT INTO proposals(site,scope,description) VALUES(?,?,?)',site,scope,clean(value))
+    if(scope==='Project')assert(labels.includes(field) && clean(value).length<=1200)
+    else field=null
+    run('INSERT INTO proposals(site,scope,description,field,prior) VALUES(?,?,?,?,?)',site,scope,clean(value),field,fields(site)[field]??'')
     return site
   }
   if(['Accept proposal','Decline proposal'].includes(action)){
     const proposal=all("SELECT * FROM proposals WHERE id=? AND site=? AND status='Pending'",id,site)[0]
     assert(proposal)
     if(action==='Accept proposal' && proposal.scope==='Project'){
-      run("UPDATE proposals SET status='Superseded' WHERE site=? AND scope='Project' AND status='Pending' AND id<>?",site,id)
-      run("INSERT INTO events(task,action,revision) SELECT id,'Project change required a rewrite',? FROM tasks WHERE site=? AND stage BETWEEN 1 AND 4",proposal.description,site)
-      run('UPDATE sites SET goal=? WHERE id=?',proposal.description,site)
-      run('UPDATE tasks SET stage=1,due=?,version=version+1 WHERE site=? AND stage BETWEEN 1 AND 4','',site)
+      const {field,prior,description}=proposal
+      if(!labels.includes(field) || (fields(site)[field]??'')!==prior)throw Error('Proposal is outdated. Submit a new comparison.')
+      run('INSERT INTO profile VALUES(?,?,?) ON CONFLICT(site,field) DO UPDATE SET value=excluded.value',site,field,description)
+      run("UPDATE proposals SET status='Superseded' WHERE site=? AND field=? AND status='Pending' AND id<>?",site,field,id)
     }
     run('UPDATE proposals SET status=? WHERE id=?',action==='Decline proposal'?'Declined':'Approved',id)
     return site
@@ -81,12 +126,15 @@ function change({action,site,id,version,value,due,scope,priority,provider,access
     }else if(action==='Request changes' && [2,3,4].includes(stage)){
       value=clean(value)
       stage=1
-    }else if(action==='Pass review' && stage===2){
+    }else if(['Pass review','Owner review'].includes(action) && stage===2){
       const author=all('SELECT author FROM queue WHERE task=?',id)[0]?.author
-      assert(!author || author==='Owner' || provider && provider!==author)
+      if(action==='Owner review')assert(!provider && ['Claude','Codex'].includes(author))
+      else assert(!author || author==='Owner' || provider && provider!==author)
+      run('INSERT OR REPLACE INTO reviews VALUES(?,?)',id,context(site))
       value=clean(value)
       stage=3
     }else if(action==='Approve revision' && stage===3){
+      checkReview(site,id)
       assert(/^\d{4}-\d\d-\d\d$/.test(due) && new Date(due).toISOString().startsWith(due))
       if(lab.current(id)){
         assert(due>=new Date().toLocaleDateString('sv-SE'))
@@ -97,7 +145,7 @@ function change({action,site,id,version,value,due,scope,priority,provider,access
       }else value=due
       stage=4
     }else if(action==='Record findings' && stage===4){
-      if(lab.current(id))assert(lab.current(id).state==='Verified' && lab.current(id).reminder)
+      if(lab.current(id))assert(lab.due(id))
       value=clean(value)
       stage=5
     }else throw Error()
@@ -117,14 +165,15 @@ function save(input){
     throw error
   }
 }
-const lab=publishing(db)
+const lab=publishing(db,checkReview)
 function snapshot(site){
   const sites=all('SELECT id,name FROM sites ORDER BY id')
   if(!sites.length)return {sites,tasks:[],events:[],messages:[],proposals:[],jobs:[]}
   site??=sites[0].id
   const project=sites.find(p=>p.id===site)
   assert(project)
-  project.goal=all('SELECT goal FROM sites WHERE id=?',site)[0].goal
+  project.profile=fields(site)
+  project.goal=describe(all('SELECT * FROM sites WHERE id=?',site)[0],project.profile)
   const tasks=all('SELECT tasks.*,priority,author FROM tasks LEFT JOIN queue ON task=tasks.id WHERE tasks.site=? ORDER BY coalesce(priority,2),tasks.id DESC',site)
   const events=all('SELECT * FROM events WHERE task IN (SELECT id FROM tasks WHERE site=?) ORDER BY rowid DESC',site)
   project.access=all('SELECT allowed FROM permissions WHERE site=?',site)[0]?.allowed||'Confirm each run'
@@ -145,7 +194,7 @@ async function launch({site,id,version,provider,included}){
   const role=['Strategist','Developer','Reviewer',null,'Analyst'][task.stage]
   assert(role && (role!=='Reviewer'||provider!==task.author))
   if(role==='Analyst' && lab.current(id)){
-    assert(lab.current(id).state==='Verified' && lab.current(id).reminder)
+    assert(lab.due(id))
   }
   assert(included===true)
   assert(!all("SELECT id FROM jobs WHERE status='Running'").length)
@@ -154,12 +203,13 @@ async function launch({site,id,version,provider,included}){
   let output=''
   try{
     const project=all('SELECT * FROM sites WHERE id=?',site)[0]
+    project.goal=describe(project)
     const notes=knowledge(site)
     const history=all('SELECT * FROM events WHERE task=? ORDER BY rowid',id)
     const backlog=all('SELECT title FROM tasks WHERE site=? AND stage=0',site).map(t=>t.title)
     output=clean(await request(role,provider,project,task,history,backlog))
     const current=all('SELECT version FROM tasks WHERE site=? AND id=?',site,id)[0]
-    if(current.version!==version || knowledge(site)!==notes || all('SELECT goal FROM sites WHERE id=?',site)[0].goal!==project.goal){
+    if(current.version!==version || knowledge(site)!==notes || describe(all('SELECT * FROM sites WHERE id=?',site)[0])!==project.goal){
       status='Outdated result discarded'
       output=''
     }else{
@@ -169,7 +219,8 @@ async function launch({site,id,version,provider,included}){
       }else save({site,id,version,action,value:output,provider})
       status=action+' · input v'+version
     }
-  }catch{
+  }catch(error){
+    status=message(error)
     output=''
   }
   run('UPDATE jobs SET status=?,output=? WHERE id=?',status,output,job)
@@ -185,17 +236,18 @@ async function dispatch(input){
   }
   assert(!busy && input.included===true)
   const access=all('SELECT allowed FROM permissions WHERE site=?',input.site)[0]
-  if(input.action!=='Verify clients' && access)assert(['Both',input.provider].includes(access.allowed))
+  assert(['Codex','Claude'].includes(input.provider))
+  if(access)assert(['Both',input.provider].includes(access.allowed))
   busy=true
   try{
     if(input.action==='Run role')return await launch(input)
     const {site,provider,value}=input
     const project=all('SELECT * FROM sites WHERE id=?',site)[0]
     assert(project)
+    project.goal=describe(project)
     if(input.action==='Verify clients'){
-      await invoke(['verify'])
+      await invoke(['verify',provider])
     }else{
-      assert(['Codex','Claude'].includes(provider))
       const question=clean(value)
       const history=all('SELECT question,answer FROM messages WHERE site=? ORDER BY rowid DESC LIMIT 5',site).reverse()
       const backlog=all('SELECT title,stage,due,priority FROM tasks LEFT JOIN queue ON task=tasks.id WHERE site=? ORDER BY coalesce(priority,2),tasks.id DESC',site)
@@ -229,6 +281,11 @@ async function rehearsal(){
     run('UPDATE tasks SET draft=? WHERE id=?','Tampered',id)
     await assert.rejects(()=>dispatch(input))
     run('UPDATE tasks SET draft=? WHERE id=?',draft,id)
+    const editorial=join(vault(site),'Editorial rules.md')
+    const original=readFileSync(editorial,'utf8')
+    writeFileSync(editorial,'New policy')
+    await assert.rejects(()=>dispatch(input),/Editorial context/)
+    writeFileSync(editorial,original)
     await dispatch(input)
     assert.equal(lab.current(id).state,'Verified')
     await assert.rejects(()=>dispatch(input))
@@ -236,7 +293,8 @@ async function rehearsal(){
     lab.schedule('2099-12-03')
     assert.equal(all("SELECT * FROM events WHERE task=? AND action LIKE 'Missed%'",id).length,1)
     for(const [serial,value] of [60,90,70,60].entries()){
-      await dispatch({...input,action:'Sample',serial:serial+1,value})
+      if(serial===1)await assert.rejects(()=>dispatch({...input,action:'Sample',serial:2,week:'2020-01-05',value:0}),/Invalid reporting week/)
+      await dispatch({...input,action:'Sample',serial:serial+1,value,week:['2020-01-05','2020-01-12','2020-01-19','2020-01-26'][serial]})
     }
     assert(lab.current(id).investigation)
     assert.equal(all('SELECT * FROM tasks WHERE site=?',site).length,2)
@@ -258,6 +316,12 @@ async function rehearsal(){
     assert.equal(lab.current(id).state,'Restored')
     save({...input,action:'Request changes',value:'Revise before reapproval'})
     await assert.rejects(()=>dispatch({...input,version:input.version+1,serial:8}))
+    save({...task,version:6,action:'Submit draft',value:'Second'})
+    save({...task,version:7,action:'Pass review',value:'Reviewed'})
+    save({...task,version:8,action:'Approve revision',due:'2099-12-31',outcome:'More',baseline:'200',period:'Weekly'})
+    run("UPDATE releases SET state='Verified',released=5,reminder='Old' WHERE task=?",id)
+    assert.throws(()=>save({...task,version:9,action:'Record findings',value:'Premature'}))
+    await assert.rejects(()=>dispatch({...task,action:'Verify clients',provider:'Codex',included:true}))
     console.log('HTTP release, missed follow-up, decline, rollback and failure pause passed')
   }finally{lab.server.close()}
 }
@@ -297,10 +361,23 @@ if(testing){
   save({...review,version:7,action:'Approve revision',due:'2028-02-01'})
   save({...review,version:8,action:'Request changes'})
   assert.throws(()=>save({...review,version:9,action:'Approve revision',due:'2028-02-01'}))
-  save({site:2,action:'Propose',scope:'Project',value:'First goal'})
-  save({site:2,action:'Propose',scope:'Project',value:'Second goal'})
+  save({site:2,action:'Propose',scope:'Project',field:'Brand voice',value:'First goal'})
+  save({site:2,action:'Propose',scope:'Project',field:'Brand voice',value:'Second goal'})
   save({site:2,action:'Accept proposal',id:3})
   assert.throws(()=>save({site:2,action:'Accept proposal',id:2}))
+  const site=save({action:'site',value:'Field test',profile:['Readers','Goal','Evidence','Weekly','Tools'],access:'Codex'})
+  save({site,action:'brief',value:'One'})
+  const id=snapshot(site).tasks[0].id
+  save({site,id,version:1,action:'Authorize brief'})
+  save({site,id,version:2,action:'Submit draft',provider:'Codex',value:'Draft'})
+  await dispatch({site,id,version:3,action:'Owner review',value:'Checked sources'})
+  save({site,action:'Propose',scope:'Project',field:'Brand voice',value:'Formal'})
+  save({site,action:'Accept proposal',id:snapshot(site).proposals[0].id})
+  const updated=snapshot(site)
+  assert.deepEqual(Object.values(updated.sites.find(s=>s.id===site).profile).sort(),['Readers','Goal','Evidence','Weekly','Tools','Formal'].sort())
+  assert.equal(updated.tasks[0].stage,3)
+  assert.throws(()=>save({site,id,version:4,action:'Approve revision',due:'2099-01-01'}),/Editorial context/)
+  await assert.rejects(()=>dispatch({site,action:'Verify clients',provider:'Claude',included:true}))
   await rehearsal()
   console.log('Isolation, stale review and approval gates passed')
 }else{
@@ -336,7 +413,6 @@ if(testing){
       res.setHeader('Content-Type','application/json')
       res.end(JSON.stringify(snapshot(site)))
     }catch(error){
-      if(error.message==='Paused')return res.writeHead(503).end('Provider paused. Check Ubuntu sign-in, plan and included limits, then verify clients again.')
-      res.writeHead(400).end('Check the inputs, duplicate project names or outdated revision. Reload before retrying.')}
+      res.writeHead(message(error).startsWith('Provider paused')?503:400).end(message(error))}
   }).listen(4387,'127.0.0.1',()=>console.log(origin))
 }

@@ -24,6 +24,7 @@ hr{border:0;border-top:1px solid #dde4dc;margin:22px 0}body{overflow-wrap:anywhe
 <script>
 let data,site,tab=0
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+const labels=['Reader, market and language','Goal, baseline and success measure','Evidence and limitations','Time zone, cadence and approval owner','Permitted tools and exclusions','Brand voice']
 const stages=['Needs authorization','Writing','In review','Needs sign-off','Follow-up','Complete']
 const roles=['Strategist','Developer','Reviewer','Owner','Analyst','Archive']
 const actions=['Authorize brief','Submit draft','Pass review','Approve revision','Record findings','']
@@ -39,7 +40,7 @@ async function localRelease(button){
  const value=action==='Sample'?document.getElementById('visits'+id).valueAsNumber:undefined
  if(action==='Sample' && (!Number.isSafeInteger(value) || value<0))return alert('Enter a weekly visit count.')
  try{
-   await post({action,value,id,version:task.version,serial:r?.serial})
+   await post({action,value,week:document.getElementById('week'+id)?.value,id,version:task.version,serial:r?.serial})
  }catch(error){alert(error.message)}
 }
 function labControls(t){
@@ -49,12 +50,12 @@ function labControls(t){
  ${r.url?'<div class=row><a target=_blank rel=noopener href="'+r.url+'preview">Preview draft</a><a target=_blank rel=noopener href="'+r.url+'">View live page</a></div>':'<p role=alert>Local site unavailable. Check port 4398.</p>'}
  <p>${esc(r.live)}</p>
  ${r.state==='Blocked'?'<p role=alert>Verification failed. Publishing paused. Check the live page before recovery.</p>':''}
- ${r.reminder && t.stage===4?'<p role=alert>'+esc(r.reminder)+' · '+t.due+'. Confirm the comparison is still relevant before running the analyst.</p>':''}
+ ${r.reminder && r.released===t.version && t.stage===4?'<p role=alert>'+esc(r.reminder)+' · '+t.due+'. Confirm the comparison is still relevant before running the analyst.</p>':''}
  <div class=row><button onclick="edit('task',${t.id})">Review v${t.version}</button>
- ${r.state!=='Blocked' && t.stage===4 && r.released!==t.version && r.live!==t.draft?'<button class=primary onclick="localRelease(this)">Publish</button>':''}
+ ${r.state!=='Blocked' && t.stage===4 && r.released!==t.version?'<button class=primary onclick="localRelease(this)">Publish</button>':''}
  ${r.canRestore?'<button onclick="localRelease(this)">Restore</button>':r.state==='Blocked'?'<button onclick="localRelease(this)">Recheck</button>':''}</div>
- ${r.investigation?'<p role=alert>Performance alert · <button onclick="edit(&quot;task&quot;,'+r.investigation+')">Investigation #'+r.investigation+'</button></p>':
- r.state==='Verified'?'<hr><label>Simulated weekly visits<input id=visits'+t.id+' type=number min=0 step=1></label><button onclick="localRelease(this)">Sample</button><p>Two consecutive weeks below 75% of your baseline ('+r.baseline+' visits) open one investigation. Current streak: '+r.low+'</p>':''}
+ ${r.investigation && r.released===t.version?'<p role=alert>Performance alert · <button onclick="edit(&quot;task&quot;,'+r.investigation+')">Investigation #'+r.investigation+'</button></p>':
+ r.state==='Verified' && r.released===t.version && t.stage===4?'<hr><label>Week ending Sunday (last sample '+esc(r.week||'none')+')<input type=date id=week'+t.id+'></label><label>Simulated weekly visits<input id=visits'+t.id+' type=number min=0 step=1></label><button onclick="localRelease(this)">Sample</button><p>Two consecutive weeks below 75% of your baseline ('+r.baseline+' visits) open one investigation. Current streak: '+r.low+'</p>':''}
  </section>`
 }
 function render(){
@@ -86,18 +87,18 @@ function render(){
  </section><aside><h2>Strategist</h2>
  <button onclick="edit('Ask strategist')">Open conversation</button>
  <hr><h2>Change requests</h2>
- ${data.proposals.filter(p=>p.site===site).map(p=>'<details><summary style="color:'+(p.scope==='Project'?'#2359ab':'#713699')+'">'+p.scope+' · '+p.status+'</summary><pre>'+esc(p.description)+'</pre>'+(p.status==='Pending'?'<button onclick="decide('+p.id+',true)">Accept proposal</button> <button onclick="decide('+p.id+',false)">Decline proposal</button>':'')+'</details>').join('')}
+ ${data.proposals.filter(p=>p.site===site).map(p=>'<details><summary style="color:'+(p.scope==='Project'?'#2359ab':'#713699')+'">'+p.scope+' · '+p.status+'</summary>'+(p.scope==='Project'?'<p>'+esc(p.field||'Legacy proposal — resubmit')+'</p><pre>Before: '+esc(p.prior??'')+'</pre>':'')+'<pre>'+esc(p.description)+'</pre>'+(p.status==='Pending'?((p.scope!=='Project'||p.field)?'<button onclick="decide('+p.id+',true)">Accept proposal</button> ':'')+'<button onclick="decide('+p.id+',false)">Decline proposal</button>':'')+'</details>').join('')}
  <button onclick="edit('Propose')">Propose a change</button>
  <hr><h2>Project vault</h2><small>${esc(project.path)}</small>
  <p>Open this folder in Obsidian. Edit the shared notes. WCAT owns the Generated folder and rebuilds handoffs there.</p>
- <hr><h2>Supervised runs</h2><button onclick="verify()">Verify clients</button><p id="checkStatus" role=status>Verification lasts one hour. Run it again after a provider pause.</p><p>Verify subscription usage before each manual run. Publishing is restricted to the local release lab.</p></aside></div>`
+ <hr><h2>Supervised runs</h2>${['Codex','Claude'].filter(name=>!['Codex','Claude','Neither'].includes(project.access)||project.access===name).map(name=>'<button onclick="verify(this.value)" value="'+name+'">Verify '+name+'</button>').join('')}<p id="checkStatus" role=status>Verification lasts one hour. Run it again after a provider pause.</p><p>Verify subscription usage before each manual run. Publishing is restricted to the local release lab.</p></aside></div>`
 }
-async function verify(){
- if(!confirm('Test each WSL client with a small fictional prompt? Confirm both subscriptions have included usage remaining and paid overages and automatic reload are off.'))return
- checkStatus.textContent='Checking both clients…'
+async function verify(provider){
+ if(!confirm('Test '+provider+' with a fictional prompt? Confirm this subscription has included usage remaining and paid overages and automatic reload are off.'))return
+ checkStatus.textContent='Checking '+provider+'…'
  try{
-   await post({action:'Verify clients',included:true})
-   checkStatus.textContent='Both clients verified for one hour.'
+   await post({action:'Verify clients',provider,included:true})
+   checkStatus.textContent=provider+' verified for one hour.'
  }catch(error){checkStatus.textContent=error.message}
 }
 async function post(input){
@@ -116,10 +117,10 @@ function edit(kind,id){
  problem.textContent=''
  const forms={
  site:`<h2>New project</h2><label>Name<input required maxlength=80 name=value></label>
- ${['Reader, market and language','Goal, baseline and success measure','Evidence and limitations','Time zone, cadence and approval owner','Permitted tools and exclusions'].map(field=>'<label>'+field+'<input required maxlength=1200 name=profile></label>').join('')}
+ ${labels.slice(0,5).map(field=>'<label>'+field+'<input required maxlength=1200 name=profile></label>').join('')}
  <label>Who can receive project notes?<select name=access><option>Neither</option><option>Both</option><option>Claude</option><option>Codex</option></select></label><p>Review your answers before saving. Every brief needs separate authorization.</p><button class=primary>Create project</button>`,
  brief:'<h2>New brief</h2><label>Reader need, target page, evidence and proposed improvement<textarea required name=value></textarea></label><button class=primary>Add to backlog</button>',
- Propose:'<h2>Request approval</h2><label>Scope<select name=scope><option>Project</option><option>Framework</option></select></label><p>Approved project text replaces the goal and returns active drafts to writing. Framework approval records a decision for manual implementation.</p><label>Proposed text<textarea required name=value></textarea></label><button class=primary>Submit proposal</button>',
+ Propose:'<h2>Request approval</h2><label>Scope<select name=scope><option>Project</option><option>Framework</option></select></label><label>Project field<select name=field>'+labels.map(k=>'<option>'+k+'</option>').join('')+'</select></label><p>Project changes update one field. Unpublished work may need fresh review. Framework approval records a decision for manual implementation.</p><label>Proposed text<textarea required name=value></textarea></label><button class=primary>Submit proposal</button>',
  'Ask strategist':`<h2>Strategist · Project conversation</h2>
  ${data.messages.filter(m=>m.site===site).reverse().map(m=>'<p><strong>'+esc(m.question)+'</strong></p><pre>'+esc(m.answer)+'</pre>').join('')}
  <label>Ask a question<input name=value required></label><button>Local status</button><p>Local commands: goal, next, upcoming.</p><select name=provider><option>Codex</option><option>Claude</option></select> <button class=primary>Consult</button>`
@@ -131,8 +132,7 @@ function edit(kind,id){
    const action=(t || event.submitter.textContent==='Consult')?event.submitter.textContent:kind
    const fields=Object.fromEntries(new FormData(editor))
    if(action==='site'){
-     fields.due=[...editor.querySelectorAll('[name=profile]')].map(input=>input.parentNode.textContent+': '+input.value).join('\n')
-     delete fields.profile
+     fields.profile=new FormData(editor).getAll('profile')
    }
    if(!['Run role','Consult'].includes(action))delete fields.provider
    else{
@@ -141,14 +141,14 @@ function edit(kind,id){
        problem.textContent='This project does not allow '+fields.provider+'.'
        return
      }
-     if(!confirm('Send this task, project goal and vault notes to '+fields.provider+'? Confirm included usage remains, extra charges and automatic reload are off, and the WSL subscription is active.'))return
+     if(!confirm('Send this task, project goal and vault notes to '+fields.provider+'? Confirm included usage remains, extra charges and automatic reload are off, and the selected subscription is active.'))return
      fields.included=true
      if(action==='Run role')delete fields.value
      delete fields.due
      problem.textContent='Waiting for '+fields.provider+'…'
    }
    if(action==='Approve revision'){
-     if(t?.lab && editor.elements.value.value.trim()){
+     if(editor.elements.value.value.trim()){
        problem.textContent='Clear the change request before signing off.'
        return
      }
@@ -179,7 +179,8 @@ function edit(kind,id){
 }
 function taskForm(t){
  const rehearsal=!!t.lab
- const peer=t.author==='Claude'?'Codex':'Claude'
+ const access=data.sites.find(p=>p.id===site).access
+ const providers=['Codex','Claude'].filter(name=>(access===name || access==='Both' || access==='Confirm each run') && (t.stage!==2 || name!==t.author))
  const history=data.events.filter(e=>e.task===t.id)
  const field=['','Markdown draft','Check sources, accessibility, search intent and accuracy','Reason for changes only','Findings or revision request',''][t.stage]
  return `<h2>${esc(t.title)}</h2><p>${roles[t.stage]} · v${t.version} · ${stages[t.stage]} ${t.due}</p>
@@ -189,10 +190,10 @@ function taskForm(t){
  ${!rehearsal && t.stage===3?'<button>Open lab</button><p>Optional local release rehearsal. Attach this task before sign-off to enable preview, verification and rollback.</p>':''}
  ${rehearsal && t.stage===3?'<p>Sign-off covers only this revision. Publishing requires a second click.</p><label>Intended result<input name=outcome></label><label>Baseline weekly visits<input name=baseline type=number min=1 step=1></label><label>Comparison period<input name=period></label>':''}
  ${t.stage===3?'<label>Follow-up date<input type=date name=due></label>':''}
- <div class=row>${actions[t.stage] && !(t.stage===2 && t.author && t.author!=='Owner')?'<button class=primary>'+actions[t.stage]+'</button>':''}
+ <div class=row>${actions[t.stage] && !(t.stage===2 && t.author && t.author!=='Owner')?'<button class=primary>'+actions[t.stage]+'</button>':t.stage===2?'<button>Owner review</button>':''}
  ${[2,3,4].includes(t.stage)?'<button>Request changes</button>':''}</div>
  ${t.stage===0?'<label>Priority<select name=priority><option value=1>High</option><option value=2>Normal</option><option value=3>Low</option></select></label><button>Rank</button>':''}
- ${[0,1,2,4].includes(t.stage)?'<hr><label>Provider<select name=provider>'+(t.stage===2 && t.author!=='Owner'?'<option>'+peer+'</option>':'<option>Codex</option><option>Claude</option>')+'</select></label> <button>Run role</button>':''}
+ ${[0,1,2,4].includes(t.stage) && providers.length?'<hr><label>Provider<select name=provider>'+providers.map(name=>'<option>'+name+'</option>').join('')+'</select></label> <button>Run role</button>':''}
  ${history[0] && /note|review|changes/i.test(history[0].action)?'<h3>Latest handoff</h3><pre>'+esc(history[0].revision)+'</pre>':''}
  <h3>Revision history</h3>${history.map(e=>'<details><summary>'+esc(e.action)+' · '+e.at+' UTC</summary><pre>'+esc(e.revision)+'</pre></details>').join('')}`
 }
