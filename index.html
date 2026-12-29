@@ -17,6 +17,8 @@ input,textarea{width:100%;margin:6px 0 15px}textarea{min-height:145px}
 pre{white-space:pre-wrap;font:inherit;background:#f5f7f3;padding:14px}dialog{width:min(720px,96vw);color:inherit}dialog::backdrop{background:#14363080}
 hr{border:0;border-top:1px solid #dde4dc;margin:22px 0}body{overflow-wrap:anywhere}
 @media(max-width:760px){.grid{grid-template-columns:1fr}h1{font-size:32px}main{padding:20px 3%}section,aside{padding:14px}}
+#team{margin:18px 0;padding:20px;border-left:4px solid #14604e}
+#team pre{max-height:220px;overflow:auto}input[type=checkbox]{width:auto;margin-right:8px}
 </style>
 <header><strong>WCAT</strong><select aria-label="Project" id="projects"></select><button onclick="edit('site')">+ Project</button><span>● Local workspace · Owner approval</span></header>
 <main id="workspace"></main>
@@ -26,7 +28,7 @@ let data,site,tab=0
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
 const labels=['Reader, market and language','Goal, baseline and success measure','Evidence and limitations','Time zone, cadence and approval owner','Permitted tools and exclusions','Brand voice']
 const stages=['Needs authorization','Writing','In review','Needs sign-off','Follow-up','Complete']
-const roles=['Strategist','Developer','Reviewer','Owner','Analyst','Archive']
+const roles=['Orchestrator','Developer','Reviewer','Owner','Analyst','Archive']
 const actions=['Authorize brief','Submit draft','Pass review','Approve revision','Record findings','']
 const tabs=['Needs you','Activity','Upcoming','Backlog']
 const today=()=>new Date().toLocaleDateString('sv-SE')
@@ -75,6 +77,9 @@ function render(){
  const lists=[pending,events,upcoming,tasks]
  workspace.innerHTML=`<div class=row><h1>${esc(project.name)}</h1><button class=primary style="margin-left:auto" onclick="edit('brief')">+ New brief</button></div>
  <p style="white-space:pre-line">${esc(project.goal)}</p><small>Permitted clients · ${esc(project.access)}</small>
+ <section id=team><div class=row><h2 style="margin:0">Orchestrator</h2><button class=primary style="margin-left:auto" onclick="edit('Ask strategist')">Open conversation</button></div>
+ ${data.messages.length?'<pre>'+esc(data.messages[0].answer)+'</pre>':'<p>Describe a reader need. The team will research it and recommend a brief or explain why to wait.</p>'}
+ </section>
  ${tasks.filter(t=>t.lab).map(labControls).join('')}
  <div class=grid><section><nav>${tabs.map((name,i)=>'<button class="'+(i===tab?'active':'')+'" onclick="tab='+i+';render()">'+name+' '+lists[i].length+'</button>').join('')}</nav>
  ${lists[tab].map(item=>{
@@ -84,9 +89,7 @@ function render(){
  <h2 style="margin-top:24px">Provider runs</h2>
  ${jobs.length?'<p role=status>'+esc(jobs[0].role)+' · '+esc(jobs[0].status)+'</p>':''}
  ${jobs.map(j=>'<details><summary>'+esc(j.provider)+' · '+esc(j.role)+' · #'+j.task+' · '+j.at+' UTC</summary><p>'+esc(j.status)+'</p><pre>'+esc(j.output)+'</pre></details>').join('')||'<p>No runs requested.</p>'}
- </section><aside><h2>Strategist</h2>
- <button onclick="edit('Ask strategist')">Open conversation</button>
- <hr><h2>Change requests</h2>
+ </section><aside><h2>Change requests</h2>
  ${data.proposals.filter(p=>p.site===site).map(p=>'<details><summary style="color:'+(p.scope==='Project'?'#2359ab':'#713699')+'">'+p.scope+' · '+p.status+'</summary>'+(p.scope==='Project'?'<p>'+esc(p.field||'Legacy proposal — resubmit')+'</p><pre>Before: '+esc(p.prior??'')+'</pre>':'')+'<pre>'+esc(p.description)+'</pre>'+(p.status==='Pending'?((p.scope!=='Project'||p.field)?'<button onclick="decide('+p.id+',true)">Accept proposal</button> ':'')+'<button onclick="decide('+p.id+',false)">Decline proposal</button>':'')+'</details>').join('')}
  <button onclick="edit('Propose')">Propose a change</button>
  <hr><h2>Project vault</h2><small>${esc(project.path)}</small>
@@ -115,35 +118,41 @@ async function decide(id,accept){
 function edit(kind,id){
  const t=data.tasks.find(t=>t.id===id)
  problem.textContent=''
+ const access=data.sites.find(p=>p.id===site)?.access
  const forms={
  site:`<h2>New project</h2><label>Name<input required maxlength=80 name=value></label>
  ${labels.slice(0,5).map(field=>'<label>'+field+'<input required maxlength=1200 name=profile></label>').join('')}
  <label>Who can receive project notes?<select name=access><option>Neither</option><option>Both</option><option>Claude</option><option>Codex</option></select></label><p>Review your answers before saving. Every brief needs separate authorization.</p><button class=primary>Create project</button>`,
  brief:'<h2>New brief</h2><label>Reader need, target page, evidence and proposed improvement<textarea required name=value></textarea></label><button class=primary>Add to backlog</button>',
  Propose:'<h2>Request approval</h2><label>Scope<select name=scope><option>Project</option><option>Framework</option></select></label><label>Project field<select name=field>'+labels.map(k=>'<option>'+k+'</option>').join('')+'</select></label><p>Project changes update one field. Unpublished work may need fresh review. Framework approval records a decision for manual implementation.</p><label>Proposed text<textarea required name=value></textarea></label><button class=primary>Submit proposal</button>',
- 'Ask strategist':`<h2>Strategist · Project conversation</h2>
+ 'Ask strategist':`<h2>Orchestrator · Project conversation</h2>
  ${data.messages.filter(m=>m.site===site).reverse().map(m=>'<p><strong>'+esc(m.question)+'</strong></p><pre>'+esc(m.answer)+'</pre>').join('')}
- <label>Ask a question<input name=value required></label><button>Local status</button><p>Local commands: goal, next, upcoming.</p><select name=provider><option>Codex</option><option>Claude</option></select> <button class=primary>Consult</button>`
+ <label>Question or assignment<textarea name=value required maxlength=8000></textarea></label><button>Local status</button><p>Local commands: goal, next, upcoming.</p>${access==='Neither'?'<p>Local mode. No providers permitted.</p>':'<label>Primary client <select name=provider>'+['Codex','Claude'].filter(n=>access===n||access==='Both'||access==='Confirm each run').map(n=>'<option>'+n+'</option>').join('')+'</select></label> <button>Consult</button><p><label>Original page copy for planning (optional)<textarea name=source maxlength=16000></textarea></label><label><input type=checkbox name=search>Allow public search for research</label></p><button class=primary>Plan assignment</button>'}`
  }
  editor.innerHTML=forms[kind]||taskForm(t)
  if(!panel.open)panel.showModal()
  editor.onsubmit=async event=>{
    event.preventDefault()
-   const action=(t || event.submitter.textContent==='Consult')?event.submitter.textContent:kind
+   const action=(t || ['Consult','Plan assignment'].includes(event.submitter.textContent))?event.submitter.textContent:kind
    const fields=Object.fromEntries(new FormData(editor))
    if(action==='site'){
      fields.profile=new FormData(editor).getAll('profile')
    }
-   if(!['Run role','Consult'].includes(action))delete fields.provider
+   if(action!=='Plan assignment')delete fields.source
+   const team=['Authorize and run','Continue team'].includes(action)
+   fields.search=fields.search==='on' && (team||action==='Plan assignment')
+   if(!team && !['Run role','Consult','Plan assignment'].includes(action))delete fields.provider
    else{
      const access=data.sites.find(p=>p.id===site).access
      if(access==='Neither' || (['Claude','Codex'].includes(access) && access!==fields.provider)){
        problem.textContent='This project does not allow '+fields.provider+'.'
        return
      }
-     if(!confirm('Send this task, project goal and vault notes to '+fields.provider+'? Confirm included usage remains, extra charges and automatic reload are off, and the selected subscription is active.'))return
+     const recipients=team && access==='Both'?'Codex and Claude':fields.provider
+     const batch=team?'Up to three drafts and three independent reviews. ':action==='Plan assignment'?'Two planning calls. ':''
+     if(!confirm(batch+'Send the brief, evidence, project notes and relevant task context to '+recipients+'? '+(fields.search?'Public search queries may disclose terms outside this project. ':'')+'Confirm included usage remains and paid extras and auto-reload are off for each client.'))return
      fields.included=true
-     if(action==='Run role')delete fields.value
+     if(team||action==='Run role')delete fields.value
      delete fields.due
      problem.textContent='Waiting for '+fields.provider+'…'
    }
@@ -159,7 +168,7 @@ function edit(kind,id){
      delete fields.period
      delete fields.baseline
    }
-   if(action==='Run role' && t.stage===1 && editor.elements.value.value!==t.draft){
+   if((team||action==='Run role') && t.stage===1 && editor.elements.value.value!==t.draft){
      problem.textContent='Submit your manual edits first or reopen the saved draft to run the developer.'
      return
    }
@@ -169,7 +178,7 @@ function edit(kind,id){
      panel.firstElementChild.disabled=true
      await post({...fields,action,id,version:t?.version})
      if(action==='Open lab'){edit('task',id);return}
-     if(kind==='Ask strategist'){edit(kind);return}
+     if(kind==='Ask strategist'){tab=0;render();edit(kind);return}
      tab=action==='Approve revision'?2:action==='Record findings'?1:0
      panel.close()
      render()
@@ -180,21 +189,23 @@ function edit(kind,id){
 function taskForm(t){
  const rehearsal=!!t.lab
  const access=data.sites.find(p=>p.id===site).access
- const providers=['Codex','Claude'].filter(name=>(access===name || access==='Both' || access==='Confirm each run') && (t.stage!==2 || name!==t.author))
+ const providers=(t.author==='Claude'?['Claude','Codex']:['Codex','Claude']).filter(name=>(access===name || access==='Both' || access==='Confirm each run') && (t.stage!==2 || name!==t.author))
  const history=data.events.filter(e=>e.task===t.id)
  const field=['','Markdown draft','Check sources, accessibility, search intent and accuracy','Reason for changes only','Findings or revision request',''][t.stage]
  return `<h2>${esc(t.title)}</h2><p>${roles[t.stage]} · v${t.version} · ${stages[t.stage]} ${t.due}</p>
+ ${history.filter(e=>e.action==='Strategy note').slice(0,1).map(e=>'<h3>Proposed brief</h3><pre>'+esc(e.revision)+'</pre>').join('')}
  ${t.draft && t.stage!==1?'<h3>Preview</h3><pre>'+esc(t.draft)+'</pre>':''}
  ${t.diff?'<details open><summary>Changes from previous draft</summary><pre>'+esc(t.diff)+'</pre></details>':''}
  ${field?'<label>'+field+'<textarea name=value maxlength=16000>'+esc(t.stage===1?t.draft:'')+'</textarea></label>':''}
  ${!rehearsal && t.stage===3?'<button>Open lab</button><p>Optional local release rehearsal. Attach this task before sign-off to enable preview, verification and rollback.</p>':''}
  ${rehearsal && t.stage===3?'<p>Sign-off covers only this revision. Publishing requires a second click.</p><label>Intended result<input name=outcome></label><label>Baseline weekly visits<input name=baseline type=number min=1 step=1></label><label>Comparison period<input name=period></label>':''}
  ${t.stage===3?'<label>Follow-up date<input type=date name=due></label>':''}
+ ${t.stage<3 && providers.length && access!=='Confirm each run'?'<p><label><input type=checkbox name=search>Allow public search during independent review</label></p><button class=primary>'+(t.stage===0?'Authorize and run':'Continue team')+'</button><p>Stops for owner sign-off or a blocker. Manual controls below.</p>':''}
  <div class=row>${actions[t.stage] && !(t.stage===2 && t.author && t.author!=='Owner')?'<button class=primary>'+actions[t.stage]+'</button>':t.stage===2?'<button>Owner review</button>':''}
  ${[2,3,4].includes(t.stage)?'<button>Request changes</button>':''}</div>
  ${t.stage===0?'<label>Priority<select name=priority><option value=1>High</option><option value=2>Normal</option><option value=3>Low</option></select></label><button>Rank</button>':''}
  ${[0,1,2,4].includes(t.stage) && providers.length?'<hr><label>Provider<select name=provider>'+providers.map(name=>'<option>'+name+'</option>').join('')+'</select></label> <button>Run role</button>':''}
- ${history[0] && /note|review|changes/i.test(history[0].action)?'<h3>Latest handoff</h3><pre>'+esc(history[0].revision)+'</pre>':''}
+ ${history[0] && history[0].action!=='Strategy note' && /note|review|changes/i.test(history[0].action)?'<h3>Latest handoff</h3><pre>'+esc(history[0].revision)+'</pre>':''}
  <h3>Revision history</h3>${history.map(e=>'<details><summary>'+esc(e.action)+' · '+e.at+' UTC</summary><pre>'+esc(e.revision)+'</pre></details>').join('')}`
 }
 projects.onchange=async()=>{

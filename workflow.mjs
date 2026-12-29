@@ -11,15 +11,19 @@ export function vault(site){
   for(const path of [root,dir])assert(!lstatSync(path).isSymbolicLink())
   return dir
 }
-export function knowledge(site){
+export function knowledge(site,role){
   const dir=vault(site)
-  return ['Audience','Brand','Architecture','Topics','Editorial rules','Findings','Strategist','Developer','Analyst','Reviewer'].map(name=>{
+  const shared=['Audience','Brand','Architecture','Topics','Editorial rules','Findings','Sources']
+  const own=role==='Orchestrator'?'Strategist':role
+  const names=role?[...shared,own]:[...shared,'Strategist','Developer','Analyst','Reviewer']
+  return names.map(name=>{
     const path=join(dir,name+'.md')
     if(!existsSync(path))writeFileSync(path,'# '+name+'\n',{flag:'wx'})
     const stat=lstatSync(path)
     assert(stat.isFile() && stat.nlink===1 && stat.size<=32000)
-    return readFileSync(path,'utf8')
-  }).join('\n')
+    const text=readFileSync(path,'utf8')
+    return name==='Sources' && text==='# Sources\n'?'':text
+  }).filter(Boolean).join('\n')
 }
 export function handoff(task,events,compact=false){
   const next=['Owner authorization','Draft','Independent review','Owner approval','Measure results','Closed'][task.stage]
@@ -29,10 +33,15 @@ export function handoff(task,events,compact=false){
   }
   const note=['# '+task.title,'Revision '+task.version,'Next: '+next,...events.map(e=>'## '+e.action+' · '+e.at+' UTC\n'+e.revision)].join('\n\n')
   if(compact)return note
-  const folder=join(vault(task.site),'Generated')
+  generated(task.site,'Task-'+task.id+'.md',note)
+  if(task.draft)generated(task.site,'Draft-'+task.id+'.md',task.draft)
+  return note
+}
+function generated(site,name,note){
+  const folder=join(vault(site),'Generated')
   mkdirSync(folder,{recursive:true})
   assert(!lstatSync(folder).isSymbolicLink())
-  const path=join(folder,'Task-'+task.id+'.md')
+  const path=join(folder,name)
   if(existsSync(path)){
     const stat=lstatSync(path)
     assert(stat.isFile() && stat.nlink===1)

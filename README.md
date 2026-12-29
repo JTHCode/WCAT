@@ -22,6 +22,21 @@ Open <http://127.0.0.1:4387>. Keep the terminal running. The preview service nee
 4. **Restore** returns the previous local page, initially blank. Publish the approved draft again. Optional simulated samples use distinct Sundays in chronological order. Two adjacent low weeks trigger investigation.
 5. Restart the server, open the due task and record findings. Only the currently verified revision can complete lab follow-up. A changed editorial context requires a new review. Use **Request changes** and resubmit first.
 
+## Coordinate a team assignment
+
+1. Verify the project’s permitted client(s) using the instructions below. In the vault put approved references, dates and excerpts in **Sources.md**. Use fictional data for a first run.
+2. In **Open conversation**, describe one outcome, for example “Help beginning gardeners select a pot with adequate drainage. Compare this page with our existing guidance.” Optionally paste a private working copy of the page. Choose **Plan assignment**. The Analyst supplies evidence. The Orchestrator compares it with the open backlog and produces a proposed brief or explains why to wait. **Consult** remains advisory.
+3. Close the conversation and inspect the brief under **Needs you**. Choose **Authorize and run** to let WCAT draft and route work to a different permitted provider for independent review. The primary selection defaults to Codex when both are available. A single-provider project stops for human review. **Continue team** resumes an interrupted assignment with a fresh confirmation.
+4. A reviewer can send a draft back to its author. Each batch permits up to three drafts and three reviews. An invalid verdict, unavailable provider or exhausted budget pauses the work. Inspect the last job and revision history before retrying. Sign-off and local release remain separate owner actions.
+
+Public search is optional, off by default and limited to the Analyst during planning and the Reviewer during coordinated review. Queries may leave the project via the selected client. Leave search off when the inputs are sensitive. Check citations yourself. The harness provides a page copy, the latest draft, escaped lab preview HTML and basic Markdown diagnostics. It does not grant a shell, production access or a live browser. Functional website testing and production integration belong to Phase 4.
+
+Role instructions are in Agents/. The Developer and Reviewer receive applicable guides from Skills/. Each role gets shared project knowledge and its own note (Strategist.md for the Orchestrator). Task outputs, including feedback and citations, are shared across providers on the assignment. SQLite retains revision history. Generated/Task-*.md and Generated/Draft-*.md are regenerated copies. Keep original material outside Generated.
+
+### Offline team regression test
+
+Stop WCAT and run `python3 -B test_team.py` on Linux with Node 24, Python 3 and Bubblewrap. The test launches disposable fictional clients and data, exercises both provider paths, and checks role separation, a wait decision, revision routing, retry limits and invalid reviews. It uses no real subscription or search service.
+
 ## Storage and upgrades
 
 Stop the server and back up both WCAT-local.sqlite (including any sidecar files) and WCAT/Vaults together before upgrading. They live under %LOCALAPPDATA% on Windows and under the home directory on Linux unless LOCALAPPDATA is set. Keep these files private and outside Git. Open an individual numbered vault in Obsidian if desired. WCAT regenerates the Generated folder.

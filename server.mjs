@@ -51,7 +51,7 @@ function checkReview(site,id){
     throw new Error('Editorial context changed or review predates upgrade. Request changes and review again.')
 }
 function message(error){
-  if(error instanceof Error && /^(Editorial context|Proposal is outdated|Context too large|Provider paused|Invalid reporting week)/.test(error.message))return error.message
+  if(error instanceof Error && /^(Team paused|Editorial context|Proposal is outdated|Context too large|Provider paused|Invalid reporting week)/.test(error.message))return error.message
   return 'Check inputs, project permissions, duplicate names or stale revisions. Reload before retrying.'
 }
 function clean(value){
@@ -188,7 +188,7 @@ function snapshot(site){
   }
   return {site,sites,tasks,events,messages:all('SELECT * FROM messages WHERE site=? ORDER BY rowid DESC',site),proposals:all('SELECT * FROM proposals WHERE site=? ORDER BY id DESC',site),jobs:all('SELECT * FROM jobs WHERE task IN (SELECT id FROM tasks WHERE site=?) ORDER BY id DESC',site)}
 }
-async function launch({site,id,version,provider,included}){
+async function launch({site,id,version,provider,included,search}){
   const task=all('SELECT tasks.*,author FROM tasks LEFT JOIN queue ON task=tasks.id WHERE tasks.site=? AND tasks.id=? AND version=?',site,id,version)[0]
   assert(task && ['Claude','Codex'].includes(provider))
   const role=['Strategist','Developer','Reviewer',null,'Analyst'][task.stage]
@@ -207,13 +207,14 @@ async function launch({site,id,version,provider,included}){
     const notes=knowledge(site)
     const history=all('SELECT * FROM events WHERE task=? ORDER BY rowid',id)
     const backlog=all('SELECT title FROM tasks WHERE site=? AND stage=0',site).map(t=>t.title)
-    output=clean(await request(role,provider,project,task,history,backlog))
+    output=clean(await request(role,provider,project,task,history,backlog,search))
     const current=all('SELECT version FROM tasks WHERE site=? AND id=?',site,id)[0]
     if(current.version!==version || knowledge(site)!==notes || describe(all('SELECT * FROM sites WHERE id=?',site)[0])!==project.goal){
       status='Outdated result discarded'
       output=''
     }else{
-      const action=['Strategy note','Submit draft',/^PASS\s/i.test(output)?'Pass review':'Request changes',null,'Analysis note'][task.stage]
+      if(role==='Reviewer' && !/^(PASS|REVISE)\r?\n\s*\S/.test(output))throw Error('Team paused. Review needs PASS or REVISE on its own line and reasons.')
+      const action=['Strategy note','Submit draft',output.startsWith('PASS')?'Pass review':'Request changes',null,'Analysis note'][task.stage]
       if(task.stage===0 || task.stage===4){
         run('INSERT INTO events(task,action,revision) VALUES(?,?,?)',id,action,output)
       }else save({site,id,version,action,value:output,provider})
@@ -226,15 +227,89 @@ async function launch({site,id,version,provider,included}){
   run('UPDATE jobs SET status=?,output=? WHERE id=?',status,output,job)
   return site
 }
+async function plan(input,project){
+  const {site,provider,search}=input
+  const question=clean(input.value)
+  const source=input.source?clean(input.source):null
+  const baseline=context(site)
+  const pending=()=>all('SELECT title,version FROM tasks WHERE site=? AND stage<5 ORDER BY id',site).map(t=>JSON.stringify(t))
+  const backlog=pending()
+  function check(){
+    if(baseline!==context(site)||JSON.stringify(backlog)!==JSON.stringify(pending()))throw Error('Editorial context changed. Plan again.')
+  }
+  const research=clean(await request('Research',provider,project,{question},source?[{source}]:[],backlog,search))
+  check()
+  const result=clean(await request('Plan',provider,project,{question},[{research}],backlog))
+  check()
+  const decision=/^(BRIEF|WAIT)\r?\n([\s\S]+)$/.exec(result)
+  if(!decision)throw Error('Team paused. Expected BRIEF or WAIT and supporting reasons.')
+  const body=clean(decision[2])
+  db.exec('BEGIN IMMEDIATE')
+  try{
+    let answer='Wait · '+body
+    if(decision[1]==='BRIEF'){
+      const id=run('INSERT INTO tasks(site,title) VALUES(?,?)',site,body.split('\n')[0].slice(0,140)).lastInsertRowid
+      if(source)run("INSERT INTO events(task,action,revision) VALUES(?,'Original page copy',?)",id,source)
+      for(const [action,revision] of [['Owner request',question],['Research',research],['Strategy note',body]]){
+        run('INSERT INTO events(task,action,revision) VALUES(?,?,?)',id,action,revision)
+      }
+      for(const [role,output] of [['Analyst',research],['Orchestrator',body]]){
+        run('INSERT INTO jobs(task,role,provider,status,output) VALUES(?,?,?,?,?)',id,role,provider,'Planning complete',output)
+      }
+      answer='Brief #'+id+' · Needs authorization\n'+body
+    }
+    run('INSERT INTO messages VALUES(?,?,?,CURRENT_TIMESTAMP)',site,question,answer+'\n\nResearch · '+research)
+    db.exec('COMMIT')
+  }catch(error){
+    db.exec('ROLLBACK')
+    throw error
+  }
+  return site
+}
+
+// Only the owner can initiate this bounded batch. Model output never names an action or recipient.
+async function coordinate(input,allowed){
+  const {site,id,version,provider,search}=input
+  const read=()=>all('SELECT tasks.*,author FROM tasks LEFT JOIN queue ON tasks.id=queue.task WHERE site=? AND tasks.id=?',site,id)[0]
+  let task=read()
+  assert(task && task.version===version)
+  if(input.action==='Authorize and run'){
+    save({action:'Authorize brief',site,id,version})
+    task=read()
+  }
+  assert([1,2].includes(task.stage))
+  const author=['Codex','Claude'].includes(task.author)?task.author:provider
+  const peer=author==='Codex'?'Claude':'Codex'
+  const initial=context(site)
+  const stop=answer=>{
+    run('INSERT INTO messages VALUES(?,?,?,CURRENT_TIMESTAMP)',site,'Assignment #'+id,answer)
+    return site
+  }
+  let drafts=0
+  while(true){
+    const writing=task.stage===1
+    if(writing && ++drafts>3)return stop('Revision limit reached. Inspect the review before continuing.')
+    const client=writing || task.author==='Owner'?author:peer
+    if(!allowed.includes(client))return stop('Independent owner review required. No permitted second provider.')
+    const before=task.version
+    await launch({site,id,version:before,provider:client,included:true,search})
+    const next=read()
+    if(!next || next.version!==before+1 || initial!==context(site))return stop('Team paused. Check activity and the latest revision.')
+    task=next
+    if(task.stage===3)return stop('Revision '+task.version+' passed review. Inspect the draft and evidence before sign-off.')
+    if(writing?task.stage!==2:task.stage!==1)return stop('Task changed. Check the latest revision.')
+  }
+}
 let busy=false
 async function dispatch(input){
+  if(busy)throw Error('Team paused. Wait for the active provider run to finish.')
   if(input.action==='Open lab')return lab.create(input)
   if(['Publish','Restore','Sample','Recheck'].includes(input.action))return lab.release(input)
-  if(!['Run role','Verify clients','Consult'].includes(input.action)){
+  if(!['Run role','Verify clients','Consult','Plan assignment','Authorize and run','Continue team'].includes(input.action)){
     assert(!('provider' in input))
     return save(input)
   }
-  assert(!busy && input.included===true)
+  assert(input.included===true && (input.search===undefined || typeof input.search==='boolean'))
   const access=all('SELECT allowed FROM permissions WHERE site=?',input.site)[0]
   assert(['Codex','Claude'].includes(input.provider))
   if(access)assert(['Both',input.provider].includes(access.allowed))
@@ -245,6 +320,11 @@ async function dispatch(input){
     const project=all('SELECT * FROM sites WHERE id=?',site)[0]
     assert(project)
     project.goal=describe(project)
+    if(input.action==='Plan assignment')return await plan(input,project)
+    if(['Authorize and run','Continue team'].includes(input.action)){
+      const allowed=access?.allowed==='Both'?[provider,provider==='Codex'?'Claude':'Codex']:[provider]
+      return await coordinate(input,allowed)
+    }
     if(input.action==='Verify clients'){
       await invoke(['verify',provider])
     }else{

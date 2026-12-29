@@ -1,7 +1,7 @@
 import http from 'node:http'
 import assert from 'node:assert/strict'
 
-function page(text){
+export function page(text){
   const safe=text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
   return '<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>WCAT local preview</title><style>main{margin:8vh auto;padding:5%;max-width:640px;font:20px/1.6 Georgia;white-space:pre-wrap}</style><main>'+safe+'</main><a href="status">Service status</a>'
 }

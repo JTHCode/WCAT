@@ -57,18 +57,19 @@ Path.home().joinpath('session').write_text('test')
 
 
 
-def generate(provider, prompt):
+def generate(provider, prompt, search=False):
     if provider not in clients: raise ValueError('Unknown client')
     if provider=='Claude':
         account=json.loads((home/'.claude/.credentials.json').read_text())['claudeAiOauth']
         if not account.get('accessToken') or account.get('subscriptionType') not in ('pro','max') or account['expiresAt']<=time.time()*1000:
             raise ValueError('Claude subscription unavailable')
-        args=['/client','-p','--tools','','--setting-sources','','--strict-mcp-config','--no-session-persistence','--append-system-prompt',rules.read_text()]
+        args=['/client','-p','--tools','WebSearch' if search else '','--setting-sources','','--strict-mcp-config','--no-session-persistence','--append-system-prompt',rules.read_text()]
+        if search: args.extend(['--allowedTools','WebSearch'])
     else:
         account=json.loads((home/'.codex/auth.json').read_text())
         if account.get('auth_mode')!='chatgpt' or account.get('OPENAI_API_KEY') or not account.get('tokens',{}).get('access_token'):
             raise ValueError('ChatGPT subscription unavailable')
-        args=['/client','exec','--ephemeral','--disable','shell_tool','--skip-git-repo-check','--sandbox','read-only','-c','forced_login_method="chatgpt"','-']
+        args=['/client','exec','--ephemeral','--disable','shell_tool','--disable','apps','-c','web_search="live"' if search else 'web_search="disabled"','--skip-git-repo-check','--sandbox','read-only','-c','forced_login_method="chatgpt"','-']
     with tempfile.TemporaryDirectory(dir=tools) as tmp:
         folder=Path(tmp)
         if provider=='Codex':
@@ -95,7 +96,7 @@ if __name__=='__main__':
         check(selected)
         sys.exit()
     action,provider=sys.argv[1:]
-    if provider not in clients or action not in ('verify','run'):
+    if provider not in clients or action not in ('verify','run','search'):
         sys.exit('Invalid request')
     proof=tools/('verified-'+provider)
     if action=='verify':
@@ -108,7 +109,7 @@ if __name__=='__main__':
         if action=='verify':
             verify(provider,proof)
         else:
-            result=generate(provider,sys.stdin.buffer.read().decode('utf-8'))
+            result=generate(provider,sys.stdin.buffer.read().decode('utf-8'),action=='search')
             if not result or len(result)>16000:
                 proof.unlink(missing_ok=True)
                 sys.exit('Invalid response size')
